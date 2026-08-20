@@ -23,7 +23,7 @@ import {
   LayoutDashboard, Users, Layers, CreditCard,
   ClipboardCheck, BarChart3, Settings, LogOut, Lock, Bell, User, LifeBuoy,
   Dumbbell,
-  Target, Download, MoreHorizontal, CalendarDays, Building2, ChevronDown
+  Target, MoreHorizontal, CalendarDays, Building2, ChevronDown
 } from 'lucide-react';
 
 const DashboardPage = lazyWithRecovery('dashboard', () => import('./DashboardPage'));
@@ -456,10 +456,6 @@ function App() {
   const [saasGrace, setSaasGrace] = useState(false);
   const [saasGraceNoticeKey, setSaasGraceNoticeKey] = useState('');
   const [settingsTab, setSettingsTab] = useState('account'); 
-  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState(null);
-  const [canInstallApp, setCanInstallApp] = useState(false);
-  const [isIosDevice, setIsIosDevice] = useState(false);
-  const [isStandaloneMode, setIsStandaloneMode] = useState(false);
   const [showMobileMoreNav, setShowMobileMoreNav] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [notificationNowMs, setNotificationNowMs] = useState(0);
@@ -673,43 +669,6 @@ function App() {
 
   useEffect(() => {
     if (isHQ) {
-      setCanInstallApp(false);
-      setDeferredInstallPrompt(null);
-      return undefined;
-    }
-
-    const isIos = /iphone|ipad|ipod/i.test(window.navigator.userAgent || '');
-    const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
-    setIsIosDevice(isIos);
-    setIsStandaloneMode(standalone);
-
-    const onBeforeInstallPrompt = (event) => {
-      event.preventDefault();
-      setDeferredInstallPrompt(event);
-      setCanInstallApp(true);
-    };
-
-    const onAppInstalled = () => {
-      setCanInstallApp(false);
-      setDeferredInstallPrompt(null);
-      toastRef.current?.('GymVault app installed!', 'success');
-    };
-
-    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-    window.addEventListener('appinstalled', onAppInstalled);
-
-    if (isIos && !standalone) {
-      setCanInstallApp(true);
-    }
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', onAppInstalled);
-    };
-  }, [isHQ]);
-
-  useEffect(() => {
-    if (isHQ) {
       document.documentElement.classList.remove('gv-splash-active');
       return;
     }
@@ -720,28 +679,6 @@ function App() {
       document.documentElement.classList.remove('gv-splash-active');
     };
   }, [showSplash, isHQ]);
-
-  const handleInstallApp = useCallback(async () => {
-    if (isStandaloneMode) return;
-
-    if (deferredInstallPrompt) {
-      deferredInstallPrompt.prompt();
-      const choiceResult = await deferredInstallPrompt.userChoice;
-      if (choiceResult?.outcome !== 'accepted') {
-        toastRef.current?.('Install cancelled.', 'warning');
-      }
-      setDeferredInstallPrompt(null);
-      setCanInstallApp(false);
-      return;
-    }
-
-    if (isIosDevice) {
-      toastRef.current?.('On iPhone/iPad: tap Share, then Add to Home Screen.', 'warning');
-      return;
-    }
-
-    toastRef.current?.('Install prompt is not available yet on this browser.', 'warning');
-  }, [deferredInstallPrompt, isIosDevice, isStandaloneMode]);
 
   const clearAuthState = useCallback(({ redirectToLogin = true } = {}) => {
     clearSessionToken();
@@ -1836,16 +1773,6 @@ function App() {
               )}
 
               <div className="flex items-center gap-2 sm:gap-5">
-              {token && !isStandaloneMode && canInstallApp && (
-                <button
-                  onClick={handleInstallApp}
-                  className="desktop:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-50 text-indigo-600 text-[11px] font-black uppercase tracking-wider hover:bg-indigo-100 transition-colors"
-                >
-                  <Download size={13} />
-                  Add to Screen
-                </button>
-              )}
-  
                 {/* NOTIFICATION BELL */}
                 <div className="relative">
                 <button 

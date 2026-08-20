@@ -143,29 +143,6 @@ const checkFrontendShellHeaders = async () => {
   return 'cache, HSTS, CSP, framing, MIME, referrer, opener, permissions';
 };
 
-const checkManifestHeaders = async () => {
-  const response = await fetchWithRetry(`${frontendBaseUrl}/manifest.webmanifest`);
-  assert(response.ok, `expected 200, got ${response.status}`);
-  assert(headerIncludes(response, 'content-type', 'application/manifest+json'), 'manifest content-type is incorrect');
-  return String(response.headers.get('content-type') || '');
-};
-
-const checkServiceWorker = async () => {
-  const response = await fetchWithRetry(`${frontendBaseUrl}/sw.js`);
-  assert(response.ok, `expected 200, got ${response.status}`);
-  assert(headerIncludes(response, 'cache-control', 'must-revalidate'), 'service worker cache policy is incorrect');
-
-  const text = String(await response.text() || '');
-  const precacheMatch = text.match(/const PRECACHE_URLS = \[(?<body>[\s\S]*?)\];/);
-  assert(precacheMatch?.groups?.body, 'could not inspect service worker precache list');
-  const precacheBody = precacheMatch.groups.body;
-
-  assert(!precacheBody.includes('/index.html'), 'service worker precache must not include index.html');
-  assert(!precacheBody.includes('/assets/'), 'service worker precache must not include hashed asset bundles');
-
-  return String(response.headers.get('cache-control') || '');
-};
-
 const checkInvalidLogin = async (baseUrl, label) => {
   const { response, body } = await requestJson(`${baseUrl}/api/auth/login`, {
     method: 'POST',
@@ -287,8 +264,6 @@ const main = async () => {
   await runCheck('Frontend rewrite health', checkFrontendRewriteHealth);
   await runCheck('Google OAuth redirect', checkGoogleOAuthRedirect);
   await runCheck('Frontend shell headers', checkFrontendShellHeaders);
-  await runCheck('Manifest headers', checkManifestHeaders);
-  await runCheck('Service worker policy', checkServiceWorker);
   await runCheck('Frontend invalid login', () => checkInvalidLogin(frontendBaseUrl, 'frontend invalid login'));
   await runCheck('Backend invalid login', () => checkInvalidLogin(backendBaseUrl, 'backend invalid login'));
   await runCheck('Frontend billing config auth guard', () => checkAnonymousBillingConfigProtection(frontendBaseUrl, 'frontend billing config auth guard'));

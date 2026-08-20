@@ -6,7 +6,7 @@ import './index.css'
 import App from './App.jsx'
 import { clearSessionToken, getSessionToken } from './utils/authSession'
 import { applyInterfacePreferences, loadInterfacePreferencesLocal } from './utils/interfacePreferences'
-import { getApiOrigin, isNativeApp } from './utils/apiUrl'
+import { getApiOrigin } from './utils/apiUrl'
 import { invalidateIntentData } from './utils/intentDataCache'
 
 const unwrapApiData = (payload) => {
@@ -277,64 +277,19 @@ if (typeof window !== 'undefined' && !window.__gymvaultViewportSyncInstalled) {
   window.visualViewport?.addEventListener('scroll', queueViewportSync, { passive: true })
 }
 
-if ('serviceWorker' in navigator && isNativeApp()) {
-  // The native app shell serves bundled assets; unregister any web service worker to avoid stale caches and reload loops.
+// GymVault no longer ships a PWA / service worker. Unregister any previously installed
+// service worker and clear its caches so existing browser visitors stop being served stale
+// cached assets. The native app already serves its own bundled assets.
+if ('serviceWorker' in navigator) {
   navigator.serviceWorker.getRegistrations()
     .then((registrations) => registrations.forEach((registration) => registration.unregister()))
     .catch(() => undefined)
 }
 
-if ('serviceWorker' in navigator && !isNativeApp()) {
-  const SERVICE_WORKER_URL = '/sw.js?v=20260413-1'
-  let isReloadingForServiceWorker = false
-
-  const reloadForUpdatedServiceWorker = () => {
-    if (isReloadingForServiceWorker) {
-      return
-    }
-
-    isReloadingForServiceWorker = true
-    window.location.reload()
-  }
-
-  const watchServiceWorkerInstallation = (worker) => {
-    if (!worker) {
-      return
-    }
-
-    worker.addEventListener('statechange', () => {
-      if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-        reloadForUpdatedServiceWorker()
-      }
-    })
-  }
-
-  const refreshServiceWorker = () => {
-    navigator.serviceWorker.getRegistration().then((registration) => {
-      registration?.update().catch(() => undefined)
-    }).catch(() => undefined)
-  }
-
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register(SERVICE_WORKER_URL, { updateViaCache: 'none' }).then((registration) => {
-      watchServiceWorkerInstallation(registration.installing)
-      registration.addEventListener('updatefound', () => {
-        watchServiceWorkerInstallation(registration.installing)
-      })
-      registration.update().catch(() => undefined)
-    }).catch((error) => {
-      console.warn('Service worker registration failed:', error)
-    })
-  })
-
-  navigator.serviceWorker.addEventListener('controllerchange', reloadForUpdatedServiceWorker)
-
-  window.addEventListener('focus', refreshServiceWorker, { passive: true })
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      refreshServiceWorker()
-    }
-  }, { passive: true })
+if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+  caches.keys()
+    .then((keys) => keys.forEach((key) => caches.delete(key)))
+    .catch(() => undefined)
 }
 
 createRoot(document.getElementById('root')).render(
