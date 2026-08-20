@@ -1,0 +1,16 @@
+{
+  "appId": "tech.gymvault.app",
+  "appName": "GymVault",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "backgroundColor": "#0f1117",
+  "android": {
+    "backgroundColor": "#0f1117"
+  },
+  "ios": {
+    "backgroundColor": "#0f1117",
+    "contentInset": "always"
+  }
+}

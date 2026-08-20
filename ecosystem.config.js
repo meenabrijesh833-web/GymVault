@@ -17,7 +17,8 @@
  *   PM2_INSTANCES        Number of app workers. Use 'max' on bigger machines.
  *   NODE_HEAP_MB         Max V8 heap per worker in MB.
  *   PM2_MAX_MEMORY_MB    Restart threshold per worker in MB.
- */
+ *   PM2 AUTOMATICALY RESTARTS
+ */ 
 
 const parsePositiveInt = (value, fallback) => {
     const parsed = Number.parseInt(value, 10);

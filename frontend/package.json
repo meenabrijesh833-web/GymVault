@@ -12,12 +12,19 @@
     "check:prefetch": "node scripts/check-intent-prefetch.mjs",
     "check:render-profiler": "node scripts/check-render-profiler.mjs",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "cap:sync": "vite build && cap sync",
+    "cap:android": "vite build && cap sync android && cap open android",
+    "cap:ios": "vite build && cap sync ios && cap open ios",
+    "cap:assets": "capacitor-assets generate --iconBackgroundColor #0f1117 --iconBackgroundColorDark #0f1117 --splashBackgroundColor #0f1117 --splashBackgroundColorDark #0f1117"
   },
   "overrides": {
     "minimatch": "10.2.5"
   },
   "dependencies": {
+    "@capacitor/android": "^8.5.0",
+    "@capacitor/core": "^8.5.0",
+    "@capacitor/ios": "^8.5.0",
     "@tailwindcss/postcss": "^4.1.18",
     "@vercel/analytics": "^2.0.1",
     "axios": "^1.13.5",
@@ -29,6 +36,8 @@
     "recharts": "^3.7.0"
   },
   "devDependencies": {
+    "@capacitor/assets": "^3.0.5",
+    "@capacitor/cli": "^8.5.0",
     "@eslint/js": "^9.39.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",

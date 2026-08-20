@@ -6,7 +6,7 @@ import './index.css'
 import App from './App.jsx'
 import { clearSessionToken, getSessionToken } from './utils/authSession'
 import { applyInterfacePreferences, loadInterfacePreferencesLocal } from './utils/interfacePreferences'
-import { getApiOrigin } from './utils/apiUrl'
+import { getApiOrigin, isNativeApp } from './utils/apiUrl'
 import { invalidateIntentData } from './utils/intentDataCache'
 
 const unwrapApiData = (payload) => {
@@ -277,7 +277,14 @@ if (typeof window !== 'undefined' && !window.__gymvaultViewportSyncInstalled) {
   window.visualViewport?.addEventListener('scroll', queueViewportSync, { passive: true })
 }
 
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && isNativeApp()) {
+  // The native app shell serves bundled assets; unregister any web service worker to avoid stale caches and reload loops.
+  navigator.serviceWorker.getRegistrations()
+    .then((registrations) => registrations.forEach((registration) => registration.unregister()))
+    .catch(() => undefined)
+}
+
+if ('serviceWorker' in navigator && !isNativeApp()) {
   const SERVICE_WORKER_URL = '/sw.js?v=20260413-1'
   let isReloadingForServiceWorker = false
 

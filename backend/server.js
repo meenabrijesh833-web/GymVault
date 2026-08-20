@@ -130,6 +130,8 @@ if (!isProduction && currentNodeVersion !== REQUIRED_NODE_VERSION) {
 }
 
 const defaultDevOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4173', 'http://127.0.0.1:4173'];
+// Fixed origins used by the Capacitor native app shell (iOS uses capacitor://, Android https scheme uses https://localhost).
+const nativeAppOrigins = ['capacitor://localhost', 'ionic://localhost', 'http://localhost', 'https://localhost'];
 const rawTrustProxySetting = parseTrustProxySetting(process.env.TRUST_PROXY);
 const trustProxySetting = rawTrustProxySetting === true ? 1 : rawTrustProxySetting;
 
@@ -150,6 +152,9 @@ const corsOptionsDelegate = (req, callback) => {
 
     // Explicitly whitelisted origin
     if (corsOrigins.includes(origin)) return callback(null, { ...opts, origin: true });
+
+    // Capacitor native app shell (iOS/Android)
+    if (nativeAppOrigins.includes(origin)) return callback(null, { ...opts, origin: true });
 
     // Dev-mode fallback origins
     if (!isProduction && defaultDevOrigins.includes(origin)) return callback(null, { ...opts, origin: true });
