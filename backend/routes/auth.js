@@ -98,8 +98,7 @@ const getGoogleRedirectUri = () => {
     return `${parsed.origin}${parsed.pathname}`;
 };
 
-const buildFrontendAuthRedirect = ({ mode = 'login', error = '', source = '', extraParams = {} } = {}) => {
-    const targetPath = mode === 'signup' ? '/signup' : '/login';
+const buildFrontendAuthRedirect = ({ mode = 'login', error = '', source = '', extraParams = {}, client = 'web' } = {}) => {
     const params = new URLSearchParams();
     if (error) params.set('auth_error', error);
     if (source) params.set('auth_source', source);
@@ -109,7 +108,28 @@ const buildFrontendAuthRedirect = ({ mode = 'login', error = '', source = '', ex
         }
     });
     const query = params.toString();
+
+    // Native app shell: deep link back into the Capacitor app via its custom URL scheme.
+    if (client === 'native') {
+        const scheme = String(process.env.NATIVE_APP_SCHEME || 'tech.gymvault.app').trim();
+        const path = mode === 'signup' ? 'signup' : 'login';
+        return `${scheme}://${path}${query ? `?${query}` : ''}`;
+    }
+
+    const targetPath = mode === 'signup' ? '/signup' : '/login';
     return `${getFrontendUrl()}${targetPath}${query ? `?${query}` : ''}`;
+};
+
+// OAuth state carries the auth mode and, for the native app, a client marker (e.g. "login__native").
+const parseOauthState = (value) => {
+    const raw = String(value || '');
+    const separatorIndex = raw.indexOf('__');
+    const modePart = separatorIndex === -1 ? raw : raw.slice(0, separatorIndex);
+    const clientPart = separatorIndex === -1 ? '' : raw.slice(separatorIndex + 2);
+    return {
+        mode: normalizeAuthMode(modePart),
+        client: clientPart.trim().toLowerCase() === 'native' ? 'native' : 'web',
+    };
 };
 
 const GOOGLE_SIGNUP_TOKEN_TTL_SECONDS = 15 * 60;
@@ -2358,13 +2378,15 @@ router.get('/config', async (_req, res) => {
 // GET /api/auth/google — Redirect user to Google consent screen
 router.get('/google', (req, res) => {
     const mode = normalizeAuthMode(req.query?.mode);
+    const client = String(req.query?.client || '').trim().toLowerCase() === 'native' ? 'native' : 'web';
     if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
-        return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_not_configured' }));
+        return res.redirect(buildFrontendAuthRedirect({ mode, client, error: 'google_not_configured' }));
     }
     const redirectUri = getGoogleRedirectUri();
     if (!redirectUri) {
-        return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_not_configured' }));
+        return res.redirect(buildFrontendAuthRedirect({ mode, client, error: 'google_not_configured' }));
     }
+    const stateValue = client === 'native' ? `${mode}__native` : mode;
     const params = new URLSearchParams({
         client_id: process.env.GOOGLE_CLIENT_ID,
         redirect_uri: redirectUri,
@@ -2372,23 +2394,24 @@ router.get('/google', (req, res) => {
         scope: 'email profile',
         access_type: 'offline',
         prompt: 'select_account',
-        state: mode,
+        state: stateValue,
     });
     res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`);
 });
 
 // GET /api/auth/google/callback — Google sends back the auth code
 router.get('/google/callback', async (req, res) => {
-    const mode = normalizeAuthMode(req.query?.state);
+    const { mode, client } = parseOauthState(req.query?.state);
+    const authRedirect = (opts = {}) => res.redirect(buildFrontendAuthRedirect({ mode, client, ...opts }));
     const code = String(req.query?.code || '');
     if (!code) {
-        return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_cancelled' }));
+        return authRedirect({ error: 'google_cancelled' });
     }
 
     try {
         const redirectUri = getGoogleRedirectUri();
         if (!redirectUri) {
-            return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_not_configured' }));
+            return authRedirect({ error: 'google_not_configured' });
         }
 
         // Exchange code for access token
@@ -2405,7 +2428,7 @@ router.get('/google/callback', async (req, res) => {
         });
         const tokenData = await tokenRes.json();
         if (!tokenData.access_token) {
-            return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_token_failed' }));
+            return authRedirect({ error: 'google_token_failed' });
         }
 
         // Fetch Google profile
@@ -2420,18 +2443,18 @@ router.get('/google/callback', async (req, res) => {
         const avatarUrl = String(profile.picture || '');
 
         if (!email || !googleId) {
-            return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_profile_failed' }));
+            return authRedirect({ error: 'google_profile_failed' });
         }
 
         if (mode === 'signup') {
             const existingGoogleUser = await loadUserAuthContextByProvider('google_id', googleId);
             if (existingGoogleUser) {
-                return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_account_exists' }));
+                return authRedirect({ error: 'google_account_exists' });
             }
 
             const emailUser = await findExistingOauthEmailUser(email);
             if (emailUser) {
-                return res.redirect(buildFrontendAuthRedirect({ mode, error: 'google_email_in_use' }));
+                return authRedirect({ error: 'google_email_in_use' });
             }
 
             const signupToken = createGoogleSignupToken({
@@ -2441,8 +2464,7 @@ router.get('/google/callback', async (req, res) => {
                 avatarUrl,
             });
 
-            return res.redirect(buildFrontendAuthRedirect({
-                mode,
+            return authRedirect({
                 source: 'google',
                 extraParams: {
                     google_signup_token: signupToken,
@@ -2450,7 +2472,7 @@ router.get('/google/callback', async (req, res) => {
                     signup_name: fullName,
                     signup_avatar: avatarUrl,
                 },
-            }));
+            });
         }
 
         const authResult = await withTransaction(async (client) => {
@@ -2496,7 +2518,7 @@ router.get('/google/callback', async (req, res) => {
         });
 
         if (authResult.redirectError) {
-            return res.redirect(buildFrontendAuthRedirect({ mode, error: authResult.redirectError }));
+            return authRedirect({ error: authResult.redirectError });
         }
 
         const user = authResult.user;
@@ -2510,16 +2532,15 @@ router.get('/google/callback', async (req, res) => {
         const oauthBootstrapToken = createOauthBootstrapToken({ userId: user.id, source: 'google' });
 
         setUserAuthCookie(res, token);
-        res.redirect(buildFrontendAuthRedirect({
-            mode,
+        authRedirect({
             source: 'google',
             extraParams: {
                 oauth_bootstrap_token: oauthBootstrapToken,
             },
-        }));
+        });
     } catch (err) {
         console.error('GOOGLE OAUTH ERROR:', err);
-        res.redirect(buildFrontendAuthRedirect({ mode, error: 'server_error' }));
+        authRedirect({ error: 'server_error' });
     }
 });
 

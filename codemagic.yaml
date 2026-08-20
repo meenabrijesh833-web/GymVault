@@ -1,0 +1,116 @@
+# Codemagic CI/CD for the GymVault Capacitor app (frontend/).
+# Docs: https://docs.codemagic.io/yaml-quick-start/building-a-capacitor-app/
+#
+# BEFORE FIRST BUILD (one-time, in the Codemagic web UI):
+#   - Connect this GitHub repo.
+#   - Replace "you@example.com" below with your email (build artifacts are emailed to you).
+#   - For iOS device/store builds: add the "App Store Connect" integration (name it "gymvault_asc")
+#     with an Apple Developer account key. iOS builds for a real iPhone REQUIRE this.
+#   - For a signed Android release (.aab for Play Store): create an environment group named
+#     "android_signing" with CM_KEYSTORE (base64 of your keystore), CM_KEYSTORE_PASSWORD,
+#     CM_KEY_ALIAS, CM_KEY_PASSWORD. The android-test workflow below needs none of this.
+
+workflows:
+  # ── Android test build: installable debug APK, no signing required ───────────
+  android-test:
+    name: GymVault Android (test APK)
+    instance_type: linux_x2
+    max_build_duration: 60
+    environment:
+      node: 20.18.0
+      java: 21
+    scripts:
+      - name: Build web + Capacitor sync
+        script: |
+          cd frontend
+          npm install
+          npm run build
+          npx cap sync android
+      - name: Build debug APK
+        script: |
+          cd frontend/android
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
+    artifacts:
+      - frontend/android/app/build/outputs/**/*.apk
+    publishing:
+      email:
+        recipients:
+          - you@example.com
+
+  # ── Android release build: signed .aab for Google Play (needs android_signing) ─
+  android-release:
+    name: GymVault Android (release AAB)
+    instance_type: linux_x2
+    max_build_duration: 60
+    environment:
+      node: 20.18.0
+      java: 21
+      groups:
+        - android_signing
+    scripts:
+      - name: Decode keystore
+        script: |
+          echo "$CM_KEYSTORE" | base64 --decode > "$CM_BUILD_DIR/frontend/android/gymvault.keystore"
+      - name: Build web + Capacitor sync
+        script: |
+          cd frontend
+          npm install
+          npm run build
+          npx cap sync android
+      - name: Build release AAB
+        script: |
+          cd frontend/android
+          chmod +x ./gradlew
+          ./gradlew bundleRelease \
+            -Pandroid.injected.signing.store.file="$CM_BUILD_DIR/frontend/android/gymvault.keystore" \
+            -Pandroid.injected.signing.store.password="$CM_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$CM_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$CM_KEY_PASSWORD"
+    artifacts:
+      - frontend/android/app/build/outputs/**/*.aab
+    publishing:
+      email:
+        recipients:
+          - you@example.com
+
+  # ── iOS build: signed .ipa for a real iPhone / TestFlight (needs Apple account) ─
+  ios-test:
+    name: GymVault iOS (device)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    integrations:
+      app_store_connect: gymvault_asc
+    environment:
+      node: 20.18.0
+      xcode: latest
+      cocoapods: default
+      ios_signing:
+        distribution_type: development
+        bundle_identifier: tech.gymvault.app
+    scripts:
+      - name: Build web + Capacitor sync
+        script: |
+          cd frontend
+          npm install
+          npm run build
+          npx cap sync ios
+      - name: Install CocoaPods
+        script: |
+          cd frontend/ios/App
+          pod install
+      - name: Set up code signing
+        script: |
+          xcode-project use-profiles
+      - name: Build IPA
+        script: |
+          cd frontend/ios/App
+          xcode-project build-ipa --workspace "App.xcworkspace" --scheme "App"
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - frontend/ios/App/build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      email:
+        recipients:
+          - you@example.com

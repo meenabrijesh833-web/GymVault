@@ -26,6 +26,17 @@
 	<string>GymVault uses the camera to scan member QR codes for attendance check-in.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>GymVault saves member receipts and payment QR images to your photo library.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>tech.gymvault.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>tech.gymvault.app</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

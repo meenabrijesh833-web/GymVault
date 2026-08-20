@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import { QRCodeCanvas } from 'qrcode.react';
-import { buildApiUrl } from './utils/apiUrl';
+import { buildApiUrl, isNativeApp } from './utils/apiUrl';
+import { startNativeGoogleAuth } from './utils/nativeAuth';
 import MemberSelfServiceHub from './MemberSelfServiceHub';
 import {
   Dumbbell, Mail, Lock, ArrowRight, Eye, EyeOff,
@@ -1597,6 +1598,10 @@ export default function LoginPage({ setToken, onShowSignup, authErrorCode = '', 
     }
 
     rememberOwnerPortalMode();
+    if (isNativeApp()) {
+      startNativeGoogleAuth('login').catch(() => setError('Could not open Google sign-in. Please try again.'));
+      return;
+    }
     window.location.href = buildApiUrl('/api/auth/google?mode=login');
   };
 

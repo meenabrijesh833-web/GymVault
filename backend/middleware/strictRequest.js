@@ -30,7 +30,10 @@ const PROVIDER_QUERY_FIELDS = {
 };
 const ROUTE_QUERY_SCHEMAS = {
     'GET /api/auth/google': {
-        fieldRules: { mode: { type: 'string', enum: ['login', 'signup'], caseInsensitive: true } },
+        fieldRules: {
+            mode: { type: 'string', enum: ['login', 'signup'], caseInsensitive: true },
+            client: { type: 'string', enum: ['web', 'native'], caseInsensitive: true },
+        },
     },
     'GET /api/auth/google/callback': {
         requiredFields: ['state'],

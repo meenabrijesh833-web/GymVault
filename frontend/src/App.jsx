@@ -15,6 +15,7 @@ import { reportClientError } from './utils/clientErrorReporter';
 import { lazyWithRecovery } from './utils/lazyWithRecovery';
 import { invalidateIntentData } from './utils/intentDataCache';
 import { clearPageStateSnapshots } from './utils/pageStateCache';
+import { registerNativeAuthListener } from './utils/nativeAuth';
 import { prefetchMembersEntryData } from './utils/memberDataPrefetch';
 import { canPrefetchPageData, prefetchPageEntryData } from './utils/pageDataPrefetch';
 import {
@@ -624,6 +625,47 @@ function App() {
     setAuthCheckBump((n) => n + 1);
     window.history.replaceState({}, '', '/dashboard');
   }, [isHQ, stabilizeViewportAfterAuth]);
+
+  // Native app: Google OAuth returns via a custom-scheme deep link instead of a web redirect.
+  useEffect(() => {
+    if (isHQ) return undefined;
+    return registerNativeAuthListener({
+      onBootstrapToken: (nativeToken) => {
+        oauthBootstrapTokenRef.current = nativeToken;
+        writePendingOauthBootstrapToken(nativeToken);
+        setAuthCheckBump((n) => n + 1);
+      },
+      onSignup: (params) => {
+        try {
+          window.sessionStorage.setItem('gv_pending_google_signup', JSON.stringify({
+            signupToken: params.get('google_signup_token') || '',
+            email: params.get('signup_email') || '',
+            fullName: params.get('signup_name') || '',
+            avatarUrl: params.get('signup_avatar') || '',
+          }));
+        } catch {
+          // Ignore storage failures; user can retry Google sign-up.
+        }
+        setShowSignup(true);
+        window.history.pushState({}, '', '/signup');
+      },
+      onError: (code) => {
+        const messages = {
+          google_not_configured: 'Google Sign-In is not set up on this server. Use email & password.',
+          google_cancelled: 'Google sign-in was cancelled.',
+          google_token_failed: 'Google sign-in failed. Please try again.',
+          google_profile_failed: 'Could not read your Google profile. Please try again.',
+          google_signup_required: 'No account found for this Google account. Please sign up first.',
+          google_use_email_login: 'This account uses email & password. Please sign in with your password.',
+          google_account_exists: 'This Google account is already registered. Please sign in.',
+          google_email_in_use: 'This email is already registered. Use the original sign-in method.',
+          account_suspended: 'Your account is suspended. Contact GymVault HQ.',
+          server_error: 'A server error occurred. Please try again.',
+        };
+        toastRef.current?.(messages[code] || 'Google sign-in failed. Please try again.', 'error');
+      },
+    });
+  }, [isHQ]);
 
   const getPageVisibility = useCallback((pageName) => (
     currentPage === pageName ? 'gv-page-fade' : 'hidden'

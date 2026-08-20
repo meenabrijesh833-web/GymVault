@@ -1,6 +1,7 @@
 ﻿import React, { useEffect, useState } from 'react';
 import axios from 'axios';
-import { buildApiUrl } from './utils/apiUrl';
+import { buildApiUrl, isNativeApp } from './utils/apiUrl';
+import { startNativeGoogleAuth } from './utils/nativeAuth';
 import { normalizeBillingCatalog as normalizeFrontendBillingCatalog } from './utils/billingCatalog';
 import { LEGAL_ACCEPTANCE_FIELDS } from './utils/legalDocuments';
 import {
@@ -317,6 +318,10 @@ export default function SignupPage({ onShowLogin, setToken }) {
       return;
     }
 
+    if (isNativeApp()) {
+      startNativeGoogleAuth('signup').catch(() => setError('Could not open Google sign-up. Please try again.'));
+      return;
+    }
     window.location.href = buildApiUrl('/api/auth/google?mode=signup');
   };
 
