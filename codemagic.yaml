@@ -17,7 +17,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      node: 20.18.0
+      node: 22
       java: 21
     scripts:
       - name: Build web + Capacitor sync
@@ -44,7 +44,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      node: 20.18.0
+      node: 22
       java: 21
       groups:
         - android_signing
@@ -82,7 +82,7 @@ workflows:
     integrations:
       app_store_connect: gymvault_asc
     environment:
-      node: 20.18.0
+      node: 22
       xcode: latest
       cocoapods: default
       ios_signing:
