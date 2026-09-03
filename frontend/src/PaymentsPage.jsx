@@ -4,7 +4,7 @@ import {
   Search, Filter, Download, Plus, DollarSign, 
   AlertCircle, FileText, CheckCircle2, 
   Clock, X, ChevronDown, User, ArrowDownToLine, History, Wallet, CreditCard, Trash2,
-  Phone, MessageCircle, RefreshCw, Settings, Minus, ShoppingCart, MoreVertical, Package, Edit3, ChevronUp
+  Phone, MessageCircle, RefreshCw, Settings, Minus, ShoppingCart, MoreVertical, Package, Edit3, ChevronUp, ToggleRight, ToggleLeft
 } from 'lucide-react';
 import { QRCodeCanvas } from 'qrcode.react';
 import { normalizeProfileImageUrl } from './utils/profileImage';
@@ -33,6 +33,19 @@ const extractObject = (value, fallback = {}) => {
 };
 
 const roundMoney = (value) => Math.round((Number(value) || 0) * 100) / 100;
+const createPosProductForm = () => ({
+  name: '',
+  category: 'supplement',
+  price: '',
+  cost_price: '',
+  stock_qty: '',
+  product_type: 'SINGLE',
+  track_stock: true,
+  bundle_items: [],
+});
+const getPosProductType = (product) => String(product?.product_type || 'SINGLE').trim().toUpperCase();
+const isDirectStockTracked = (product) => getPosProductType(product) === 'SINGLE' && product?.track_stock !== false;
+const getCartStockLimit = (product) => (isDirectStockTracked(product) || getPosProductType(product) === 'BUNDLE' ? Number(product?.stock_qty || 0) : 1000000);
 
 const PAYROLL_STATUS_META = {
   PENDING_APPROVAL: {
@@ -216,8 +229,7 @@ const INSIGHT_TONE_STYLES = {
 const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null, focusAction = null, onFocusHandled, focusSection = null, onSectionHandled, isActive = true }) => {
   const { token, toast, showConfirm, currentUser = null } = appRuntime;
   const isOwner = String(currentUser?.role || '').toUpperCase() === 'OWNER';
-  const currentPlanId = String(currentUser?.saas_plan || currentUser?.current_plan || '').trim().toLowerCase();
-  const canAccessPos = currentPlanId === 'growth' || currentPlanId === 'pro';
+  const canAccessPos = true;
   const branchDirectory = normalizeBranchDirectory(appRuntime.branchDirectory);
   const defaultBranchId = getDefaultBranchId(branchDirectory);
   const operationsBranchId = appRuntime.operationsBranchId || currentUser?.branch_id || defaultBranchId;
@@ -395,7 +407,7 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
   const [autoPayForm, setAutoPayForm] = useState({ user_id: '', base_pay: '', pay_day: '1', auto_enabled: true });
   const [autoPaySaving, setAutoPaySaving] = useState(false);
   const [showPosModal, setShowPosModal] = useState(false);
-  const [posForm, setPosForm] = useState({ name: '', category: 'supplement', price: '', cost_price: '', stock_qty: '' });
+  const [posForm, setPosForm] = useState(() => createPosProductForm());
   const [posAnalytics, setPosAnalytics] = useState(null);
   const [posProductSaving, setPosProductSaving] = useState(false);
   const [posSearch, setPosSearch] = useState('');
@@ -786,7 +798,7 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
       }
       setShowPosModal(false);
       setPosEditingProduct(null);
-      setPosForm({ name: '', category: 'supplement', price: '', cost_price: '', stock_qty: '' });
+      setPosForm(createPosProductForm());
       fetchPosProducts();
       if (canAccessPos) { fetchPosAnalytics(); }
     } catch { toast?.('Failed to save product', 'error'); }
@@ -830,7 +842,16 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
 
   const openEditProduct = (product) => {
     setPosEditingProduct(product);
-    setPosForm({ name: product.name, category: product.category || 'supplement', price: String(product.price), cost_price: String(product.cost_price || ''), stock_qty: String(product.stock_qty) });
+    setPosForm({
+      name: product.name,
+      category: product.category || 'supplement',
+      price: String(product.price),
+      cost_price: String(product.cost_price || ''),
+      stock_qty: String(getPosProductType(product) === 'BUNDLE' ? '' : product.stock_qty),
+      product_type: getPosProductType(product),
+      track_stock: product.track_stock !== false,
+      bundle_items: Array.isArray(product.bundle_items) ? product.bundle_items.map((item) => ({ product_id: String(item.product_id), quantity: String(item.quantity || 1) })) : [],
+    });
     setShowPosModal(true);
     setPosMenuOpenId(null);
   };
@@ -838,7 +859,8 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
   const addProductToCart = (product) => {
     const existing = posCart.find((item) => item.product_id === product.id);
     const nextQuantity = (existing?.quantity || 0) + 1;
-    if (nextQuantity > Number(product.stock_qty || 0)) {
+    const stockLimit = getCartStockLimit(product);
+    if (nextQuantity > stockLimit) {
       toast?.('No more stock available for this product.', 'warning');
       return;
     }
@@ -851,14 +873,15 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
         name: product.name,
         unit_price: Number(product.price || 0),
         quantity: 1,
-        stock_qty: Number(product.stock_qty || 0),
+        stock_qty: stockLimit,
+        product_type: getPosProductType(product),
       }];
     });
   };
 
   const updateCartQuantity = (productId, quantity) => {
     setPosCart((prev) => prev
-      .map((item) => item.product_id === productId ? { ...item, quantity: Math.max(1, Math.min(Number(quantity || 1), item.stock_qty)) } : item)
+      .map((item) => item.product_id === productId ? { ...item, quantity: Math.max(1, Math.min(Number(quantity || 1), Number(item.stock_qty || 0))) } : item)
       .filter((item) => item.quantity > 0));
   };
 
@@ -868,7 +891,26 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
 
   const posCartTotal = useMemo(() => posCart.reduce((sum, item) => sum + (Number(item.unit_price || 0) * Number(item.quantity || 0)), 0), [posCart]);
 
-  const POS_CATEGORIES = ['all', 'supplement', 'merchandise', 'accessory', 'beverage', 'other'];
+  const POS_CATEGORIES = ['all', 'supplement', 'beverage', 'bundle', 'service', 'merchandise', 'accessory', 'other'];
+  const bundleComponentOptions = useMemo(() => posProducts.filter((product) => (
+    getPosProductType(product) === 'SINGLE'
+    && Number(product.id) !== Number(posEditingProduct?.id || 0)
+  )), [posEditingProduct, posProducts]);
+  const addBundleComponent = () => {
+    const usedIds = new Set((posForm.bundle_items || []).map((item) => String(item.product_id)));
+    const nextProduct = bundleComponentOptions.find((product) => !usedIds.has(String(product.id)));
+    if (!nextProduct) return;
+    setPosForm((prev) => ({ ...prev, bundle_items: [...(prev.bundle_items || []), { product_id: String(nextProduct.id), quantity: '1' }] }));
+  };
+  const updateBundleComponent = (index, key, value) => {
+    setPosForm((prev) => ({
+      ...prev,
+      bundle_items: (prev.bundle_items || []).map((item, itemIndex) => (itemIndex === index ? { ...item, [key]: value } : item)),
+    }));
+  };
+  const removeBundleComponent = (index) => {
+    setPosForm((prev) => ({ ...prev, bundle_items: (prev.bundle_items || []).filter((_item, itemIndex) => itemIndex !== index) }));
+  };
   const filteredPosProducts = useMemo(() => {
     let list = posProducts;
     if (posCategoryFilter !== 'all') list = list.filter(p => (p.category || '').toLowerCase() === posCategoryFilter);
@@ -2846,9 +2888,18 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
                 ) : (
                   <div className="grid grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3">
                     {filteredPosProducts.map(p => {
+                      const productType = getPosProductType(p);
+                      const tracksDirectStock = isDirectStockTracked(p);
                       const stockQty = Number(p.stock_qty || 0);
-                      const lowStock = stockQty > 0 && stockQty <= Number(p.low_stock_threshold || 5);
-                      const outOfStock = stockQty <= 0;
+                      const lowStock = (tracksDirectStock || productType === 'BUNDLE') && stockQty > 0 && stockQty <= Number(p.low_stock_threshold || 5);
+                      const outOfStock = (tracksDirectStock || productType === 'BUNDLE') && stockQty <= 0;
+                      const stockLabel = productType === 'SERVICE'
+                        ? 'Service'
+                        : productType === 'BUNDLE'
+                          ? (outOfStock ? 'Bundle unavailable' : lowStock ? `${stockQty} bundles left` : `${stockQty} bundles ready`)
+                          : tracksDirectStock
+                            ? (outOfStock ? 'Out of Stock' : lowStock ? `${stockQty} left` : `${stockQty} in stock`)
+                            : 'Stock not tracked';
                       return (
                         <div
                           key={p.id}
@@ -2877,14 +2928,17 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
 
                           <div className="pr-8">
                             <p className="text-sm font-bold text-slate-800 truncate">{p.name}</p>
-                            <p className="text-[10px] uppercase font-bold text-slate-400 mt-0.5">{p.category}</p>
+                            <div className="mt-1 flex flex-wrap gap-1.5">
+                              <span className="text-[10px] uppercase font-bold text-slate-400">{p.category}</span>
+                              {productType !== 'SINGLE' && <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[9px] font-black uppercase text-indigo-600">{productType}</span>}
+                            </div>
                           </div>
 
                           <div className="mt-3 flex items-end justify-between gap-2">
                             <div>
                               <p className="text-lg font-black text-slate-900">₹{Number(p.price).toLocaleString()}</p>
-                              <span className={`inline-block mt-1 px-2 py-0.5 rounded-md text-[9px] font-black uppercase ${outOfStock ? 'bg-slate-200 text-slate-500' : lowStock ? 'bg-rose-100 text-rose-600' : 'bg-emerald-100 text-emerald-600'}`}>
-                                {outOfStock ? 'Out of Stock' : lowStock ? `${stockQty} left` : `${stockQty} in stock`}
+                              <span className={`inline-block mt-1 px-2 py-0.5 rounded-md text-[9px] font-black uppercase ${outOfStock ? 'bg-slate-200 text-slate-500' : lowStock ? 'bg-rose-100 text-rose-600' : productType === 'SERVICE' || !tracksDirectStock ? 'bg-sky-100 text-sky-600' : 'bg-emerald-100 text-emerald-600'}`}>
+                                {stockLabel}
                               </span>
                             </div>
                             <button
@@ -3817,22 +3871,69 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
       {/* ── Add POS Product Modal ── */}
       {showPosModal && (
         <div className="app-modal-shell z-[90] bg-slate-900/60 backdrop-blur-sm">
-          <div className="app-modal-panel bg-white rounded-[28px] w-full max-w-md shadow-2xl overflow-hidden">
+          <div className="app-modal-panel bg-white rounded-[28px] w-full max-w-2xl shadow-2xl overflow-hidden">
             <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
               <div><h2 className="text-xl font-black text-slate-900">{posEditingProduct ? 'Edit Product' : 'Add Product'}</h2></div>
-              <button onClick={() => { setShowPosModal(false); setPosEditingProduct(null); setPosForm({ name: '', category: 'supplement', price: '', cost_price: '', stock_qty: '' }); }} className="p-2 hover:bg-slate-100 rounded-xl"><X size={18} /></button>
+              <button onClick={() => { setShowPosModal(false); setPosEditingProduct(null); setPosForm(createPosProductForm()); }} className="p-2 hover:bg-slate-100 rounded-xl"><X size={18} /></button>
             </div>
             <div className="p-6 space-y-4">
               <div><label className="text-xs font-bold text-slate-600 block mb-1">Product Name</label><input value={posForm.name} onChange={e => setPosForm(p => ({ ...p, name: e.target.value }))} className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm" placeholder="e.g. Creatine Monohydrate" /></div>
+              <div>
+                <label className="text-xs font-bold text-slate-600 block mb-2">Product Type</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    ['SINGLE', 'Product'],
+                    ['SERVICE', 'Service'],
+                    ['BUNDLE', 'Bundle'],
+                  ].map(([type, label]) => (
+                    <button key={type} type="button" onClick={() => setPosForm((p) => ({ ...p, product_type: type, category: type === 'BUNDLE' ? 'bundle' : type === 'SERVICE' ? 'service' : p.category, track_stock: type === 'SINGLE', stock_qty: type === 'SINGLE' ? p.stock_qty : '' }))} className={`rounded-xl border px-3 py-2.5 text-xs font-black transition-colors ${posForm.product_type === type ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'}`}>{label}</button>
+                  ))}
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs font-bold text-slate-600 block mb-1">Category</label>
                   <select value={posForm.category} onChange={e => setPosForm(p => ({ ...p, category: e.target.value }))} className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm">
-                    {['supplement', 'merchandise', 'accessory', 'beverage', 'other'].map(c => <option key={c} value={c}>{c}</option>)}
+                    {['supplement', 'beverage', 'bundle', 'service', 'merchandise', 'accessory', 'other'].map(c => <option key={c} value={c}>{c}</option>)}
                   </select>
                 </div>
-                <div><label className="text-xs font-bold text-slate-600 block mb-1">Stock Qty</label><input type="number" min="0" value={posForm.stock_qty} onChange={e => setPosForm(p => ({ ...p, stock_qty: e.target.value }))} className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm" placeholder="0" /></div>
+                <div>
+                  <label className="text-xs font-bold text-slate-600 block mb-1">Stock Qty</label>
+                  <input type="number" min="0" value={posForm.stock_qty} disabled={posForm.product_type !== 'SINGLE' || !posForm.track_stock} onChange={e => setPosForm(p => ({ ...p, stock_qty: e.target.value }))} className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm disabled:bg-slate-100 disabled:text-slate-400" placeholder={posForm.product_type === 'BUNDLE' ? 'Derived from bundle' : '0'} />
+                </div>
               </div>
+              {posForm.product_type === 'SINGLE' && (
+                <button type="button" onClick={() => setPosForm((p) => ({ ...p, track_stock: !p.track_stock, stock_qty: p.track_stock ? '' : p.stock_qty }))} className="inline-flex items-center gap-2 rounded-xl bg-slate-50 border border-slate-100 px-3 py-2 text-xs font-black text-slate-600">
+                  {posForm.track_stock ? <ToggleRight size={20} /> : <ToggleLeft size={20} />} Track stock for this product
+                </button>
+              )}
+              {posForm.product_type === 'BUNDLE' && (
+                <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-black uppercase tracking-widest text-indigo-600">Bundle Components</p>
+                      <p className="text-xs font-medium text-indigo-700/80 mt-0.5">Stock is calculated from selected products.</p>
+                    </div>
+                    <button type="button" onClick={addBundleComponent} disabled={bundleComponentOptions.length === 0} className="rounded-xl bg-indigo-600 px-3 py-2 text-xs font-black text-white disabled:opacity-50">Add Item</button>
+                  </div>
+                  {(posForm.bundle_items || []).length === 0 ? (
+                    <p className="rounded-xl bg-white/80 px-3 py-3 text-xs font-bold text-indigo-500">Select products to create a bundle.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {(posForm.bundle_items || []).map((item, index) => (
+                        <div key={`${item.product_id}-${index}`} className="grid grid-cols-[1fr_88px_36px] gap-2">
+                          <select value={item.product_id} onChange={(e) => updateBundleComponent(index, 'product_id', e.target.value)} className="rounded-xl border border-indigo-100 bg-white px-3 py-2 text-sm font-bold text-slate-800">
+                            <option value="">Choose product</option>
+                            {bundleComponentOptions.map((product) => <option key={product.id} value={product.id}>{product.name} · {Number(product.stock_qty || 0)} left</option>)}
+                          </select>
+                          <input type="number" min="1" value={item.quantity} onChange={(e) => updateBundleComponent(index, 'quantity', e.target.value)} className="rounded-xl border border-indigo-100 bg-white px-3 py-2 text-sm font-bold text-slate-800" />
+                          <button type="button" onClick={() => removeBundleComponent(index)} className="rounded-xl bg-white text-rose-500 border border-indigo-100 flex items-center justify-center"><X size={16} /></button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs font-bold text-slate-600 block mb-1">Selling Price (₹)</label>
@@ -3860,14 +3961,14 @@ const PaymentsPage = ({ appRuntime, defaultFilter = 'All', focusPaymentId = null
                   </div>
                 </div>
               )}
-              {posForm.cost_price && posForm.stock_qty && Number(posForm.stock_qty) > 0 && Number(posForm.cost_price) > 0 && !posEditingProduct && (
+              {posForm.product_type === 'SINGLE' && posForm.track_stock && posForm.cost_price && posForm.stock_qty && Number(posForm.stock_qty) > 0 && Number(posForm.cost_price) > 0 && !posEditingProduct && (
                 <div className="rounded-xl bg-amber-50 border border-amber-100 px-4 py-2.5 flex items-center gap-2">
                   <span className="text-[10px] font-black uppercase tracking-widest text-amber-600">Stock purchase cost</span>
                   <span className="text-sm font-black text-amber-700 ml-auto">₹{(Number(posForm.cost_price) * Number(posForm.stock_qty)).toLocaleString()}</span>
-                  <span className="text-[10px] text-amber-500">→ auto-added to Expenses</span>
+                  <span className="text-[10px] text-amber-500">auto-added to Expenses</span>
                 </div>
               )}
-              <button onClick={handleSavePosProduct} disabled={posProductSaving || !posForm.name || !posForm.price} className="w-full py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed">
+              <button onClick={handleSavePosProduct} disabled={posProductSaving || !posForm.name || !posForm.price || (posForm.product_type === 'BUNDLE' && !(posForm.bundle_items || []).length)} className="w-full py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed">
                 {posProductSaving ? 'Saving...' : posEditingProduct ? 'Update Product' : 'Save Product'}
               </button>
             </div>

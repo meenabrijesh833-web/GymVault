@@ -49,6 +49,8 @@ const supportRoutes = require('./routes/support');
 const financeRoutes = require('./routes/finance');
 const exportRoutes = require('./routes/exports');
 const trainerRoutes = require('./routes/trainers');
+const publicRoutes = require('./routes/public');
+const growthRoutes = require('./routes/growth');
 
 dotenv.config();
 const app = express();
@@ -458,6 +460,8 @@ app.use('/api/support', supportRoutes);
 app.use('/api/finance', financeRoutes);
 app.use('/api/exports', exportRoutes);
 app.use('/api/trainers', trainerRoutes);
+app.use('/api/public', publicRoutes);
+app.use('/api/growth', growthRoutes);
 
 // Auth Status Check
 app.get('/api/auth/me', auth, async (req, res) => {

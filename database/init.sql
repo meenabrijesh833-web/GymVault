@@ -15,6 +15,23 @@ CREATE TABLE IF NOT EXISTS gyms (
     created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+ALTER TABLE gyms
+    ADD COLUMN IF NOT EXISTS phone VARCHAR(30),
+    ADD COLUMN IF NOT EXISTS email VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS address TEXT,
+    ADD COLUMN IF NOT EXISTS website TEXT,
+    ADD COLUMN IF NOT EXISTS support_whatsapp VARCHAR(30),
+    ADD COLUMN IF NOT EXISTS public_slug VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS public_profile JSONB DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS local_seo_profile JSONB DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS referral_settings JSONB DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS review_settings JSONB DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS recurring_billing_settings JSONB DEFAULT '{}'::jsonb;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gyms_public_slug_unique
+    ON gyms (LOWER(public_slug))
+    WHERE public_slug IS NOT NULL AND public_slug <> '';
+
 -- 2. USERS: Gym owners and staff who log in
 CREATE TABLE IF NOT EXISTS users (
     id            SERIAL PRIMARY KEY,
@@ -133,6 +150,15 @@ CREATE TABLE IF NOT EXISTS members (
     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+ALTER TABLE members
+    ADD COLUMN IF NOT EXISTS referral_code VARCHAR(80),
+    ADD COLUMN IF NOT EXISTS referred_by_code VARCHAR(80),
+    ADD COLUMN IF NOT EXISTS review_last_requested_at TIMESTAMPTZ;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_members_referral_code_unique
+    ON members (gym_id, referral_code)
+    WHERE referral_code IS NOT NULL AND referral_code <> '';
+
 -- 5. MEMBERSHIPS: The active subscription link (who bought what, when does it expire)
 CREATE TABLE IF NOT EXISTS memberships (
     id         SERIAL PRIMARY KEY,
@@ -171,6 +197,18 @@ CREATE TABLE IF NOT EXISTS leads (
     created_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at          TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE leads
+    ADD COLUMN IF NOT EXISTS source_detail VARCHAR(240) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS utm_source VARCHAR(120) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS utm_medium VARCHAR(120) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS utm_campaign VARCHAR(120) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS referral_code VARCHAR(80) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS public_widget_source VARCHAR(120) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ai_front_desk_summary TEXT DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_leads_public_attribution
+    ON leads (gym_id, utm_source, utm_campaign, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS class_types (
     id               SERIAL PRIMARY KEY,
@@ -358,11 +396,22 @@ CREATE TABLE IF NOT EXISTS pos_products (
     price        DECIMAL(10,2) NOT NULL DEFAULT 0,
     cost_price   DECIMAL(10,2) DEFAULT 0,
     stock_qty    INTEGER DEFAULT 0,
+    product_type VARCHAR(20) DEFAULT 'SINGLE',
+    track_stock  BOOLEAN DEFAULT TRUE,
     low_stock_threshold INTEGER DEFAULT 5,
     sku          VARCHAR(60) DEFAULT '',
     is_active    BOOLEAN DEFAULT TRUE,
     deleted_at   TIMESTAMPTZ,
     created_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS pos_bundle_items (
+    id                   SERIAL PRIMARY KEY,
+    gym_id               INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    bundle_product_id    INTEGER REFERENCES pos_products(id) ON DELETE CASCADE,
+    component_product_id INTEGER REFERENCES pos_products(id) ON DELETE RESTRICT,
+    quantity             INTEGER NOT NULL DEFAULT 1,
+    created_at           TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (gym_id, bundle_product_id, component_product_id)
 );
 CREATE TABLE IF NOT EXISTS pos_sales (
     id           SERIAL PRIMARY KEY,
@@ -453,6 +502,12 @@ CREATE TABLE IF NOT EXISTS payments (
     deleted_at     TIMESTAMP,
     created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE payments
+    ADD COLUMN IF NOT EXISTS recurring_enabled BOOLEAN DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS autopay_status VARCHAR(30) DEFAULT 'NOT_ENABLED',
+    ADD COLUMN IF NOT EXISTS dunning_attempts INTEGER DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS last_dunning_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS payment_collections (
     id               SERIAL PRIMARY KEY,
     gym_id           INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
@@ -464,6 +519,61 @@ CREATE TABLE IF NOT EXISTS payment_collections (
     collected_by     INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS dunning_runs (
+    id SERIAL PRIMARY KEY,
+    gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    channel VARCHAR(30) DEFAULT 'WHATSAPP',
+    candidate_count INTEGER DEFAULT 0,
+    total_due NUMERIC(12, 2) DEFAULT 0,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS dunning_attempts (
+    id SERIAL PRIMARY KEY,
+    gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    run_id INTEGER REFERENCES dunning_runs(id) ON DELETE SET NULL,
+    payment_id INTEGER REFERENCES payments(id) ON DELETE CASCADE,
+    member_id INTEGER REFERENCES members(id) ON DELETE CASCADE,
+    channel VARCHAR(30) DEFAULT 'WHATSAPP',
+    amount_due NUMERIC(12, 2) DEFAULT 0,
+    status VARCHAR(30) DEFAULT 'QUEUED',
+    message TEXT DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_dunning_attempts_gym_created
+    ON dunning_attempts (gym_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS review_requests (
+    id SERIAL PRIMARY KEY,
+    gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    member_id INTEGER REFERENCES members(id) ON DELETE CASCADE,
+    channel VARCHAR(30) DEFAULT 'WHATSAPP',
+    review_url TEXT DEFAULT '',
+    status VARCHAR(30) DEFAULT 'QUEUED',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_requests_gym_created
+    ON review_requests (gym_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS member_referrals (
+    id SERIAL PRIMARY KEY,
+    gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    referrer_member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+    lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+    referral_code VARCHAR(80) DEFAULT '',
+    reward_status VARCHAR(30) DEFAULT 'PENDING',
+    reward_value NUMERIC(10, 2) DEFAULT 0,
+    source VARCHAR(80) DEFAULT 'Public Funnel',
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_referrals_gym_created
+    ON member_referrals (gym_id, created_at DESC);
 
 -- 7. ATTENDANCE: Every check-in event — enables real-time tracking
 CREATE TABLE IF NOT EXISTS attendance (
@@ -527,6 +637,38 @@ CREATE TABLE IF NOT EXISTS member_notification_automation_log (
     push_sent_count  INTEGER DEFAULT 0,
     created_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (gym_id, member_id, local_date)
+);
+
+CREATE TABLE IF NOT EXISTS member_whatsapp_automation_log (
+    id               SERIAL PRIMARY KEY,
+    gym_id           INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    member_id        INTEGER REFERENCES members(id) ON DELETE CASCADE,
+    local_date       DATE NOT NULL,
+    slot_key         VARCHAR(30) NOT NULL,
+    automation_key   VARCHAR(60) NOT NULL,
+    template_key     VARCHAR(60) DEFAULT '',
+    status           VARCHAR(30) DEFAULT 'QUEUED',
+    message          TEXT DEFAULT '',
+    delivery_log_id  INTEGER,
+    created_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (gym_id, member_id, local_date, automation_key)
+);
+
+CREATE TABLE IF NOT EXISTS revenue_leakage_findings (
+    id             SERIAL PRIMARY KEY,
+    gym_id         INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+    local_date     DATE NOT NULL,
+    leakage_key    VARCHAR(80) NOT NULL,
+    source_ref     VARCHAR(120) DEFAULT '',
+    title          VARCHAR(200) NOT NULL,
+    message        TEXT NOT NULL,
+    severity       VARCHAR(20) DEFAULT 'MEDIUM',
+    amount         NUMERIC(12, 2) DEFAULT 0,
+    status         VARCHAR(20) DEFAULT 'OPEN',
+    staff_task_id  INTEGER REFERENCES staff_tasks(id) ON DELETE SET NULL,
+    created_at     TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    resolved_at    TIMESTAMPTZ,
+    UNIQUE (gym_id, local_date, leakage_key, source_ref)
 );
 
 -- =============================================================
@@ -640,6 +782,8 @@ CREATE INDEX IF NOT EXISTS idx_expenses_bill_date ON expenses(bill_date);
 CREATE INDEX IF NOT EXISTS idx_payroll_entries_gym_id ON payroll_entries(gym_id);
 CREATE INDEX IF NOT EXISTS idx_payroll_entries_user_id ON payroll_entries(user_id);
 CREATE INDEX IF NOT EXISTS idx_pos_products_gym_id ON pos_products(gym_id);
+CREATE INDEX IF NOT EXISTS idx_pos_bundle_items_bundle ON pos_bundle_items(bundle_product_id);
+CREATE INDEX IF NOT EXISTS idx_pos_bundle_items_component ON pos_bundle_items(component_product_id);
 CREATE INDEX IF NOT EXISTS idx_pos_sales_gym_id ON pos_sales(gym_id);
 CREATE INDEX IF NOT EXISTS idx_pos_sales_member_id ON pos_sales(member_id);
 CREATE INDEX IF NOT EXISTS idx_access_policies_gym_id ON access_policies(gym_id);
@@ -647,6 +791,12 @@ CREATE INDEX IF NOT EXISTS idx_access_policies_plan_id ON access_policies(plan_i
 CREATE INDEX IF NOT EXISTS idx_saved_reports_gym_id ON saved_reports(gym_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_gym_id ON api_keys(gym_id);
 CREATE INDEX IF NOT EXISTS idx_webhooks_gym_id ON webhooks(gym_id);
+CREATE INDEX IF NOT EXISTS idx_notification_automation_log_gym_date ON notification_automation_log(gym_id, local_date DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_automation_log_created_at ON notification_automation_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_gym_date ON member_notification_automation_log(gym_id, local_date DESC);
+CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_member_date ON member_notification_automation_log(member_id, local_date DESC);
+CREATE INDEX IF NOT EXISTS idx_member_whatsapp_automation_log_gym_date ON member_whatsapp_automation_log(gym_id, local_date DESC);
+CREATE INDEX IF NOT EXISTS idx_revenue_leakage_findings_gym_date ON revenue_leakage_findings(gym_id, local_date DESC, status);
 
 -- Payments: fast lookup by member and gym
 CREATE INDEX IF NOT EXISTS idx_payments_user_id      ON payments(user_id);
@@ -811,6 +961,12 @@ ALTER TABLE attendance ADD COLUMN IF NOT EXISTS was_override BOOLEAN DEFAULT FAL
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS latitude DECIMAL(9,6);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS longitude DECIMAL(9,6);
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS is_suspicious BOOLEAN DEFAULT FALSE;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_reason TEXT DEFAULT '';
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_score INTEGER DEFAULT 0;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_visit_count INTEGER DEFAULT 0;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_detected_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_attendance_suspicious_gym_time ON attendance (gym_id, check_in_time DESC) WHERE is_suspicious = TRUE;
 
 CREATE TABLE IF NOT EXISTS rfid_devices (
     id              SERIAL PRIMARY KEY,
@@ -991,6 +1147,7 @@ ALTER TABLE gyms ADD COLUMN IF NOT EXISTS messaging_whatsapp_templates_last_sync
 ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_enabled BOOLEAN DEFAULT FALSE;
 ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_monthly_limit INTEGER DEFAULT 500;
 ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_per_campaign_limit INTEGER DEFAULT 50;
+ALTER TABLE gyms ADD COLUMN IF NOT EXISTS notification_automation_settings JSONB DEFAULT '{}'::jsonb;
 ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_channels JSONB DEFAULT '{"whatsapp": true, "sms": false}'::jsonb;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_gyms_messaging_whatsapp_number_unique
@@ -1041,6 +1198,8 @@ ALTER TABLE memberships ADD COLUMN IF NOT EXISTS auto_renew BOOLEAN DEFAULT FALS
 ALTER TABLE members ADD COLUMN IF NOT EXISTS family_group_id INTEGER;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
 ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
+ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS product_type VARCHAR(20) DEFAULT 'SINGLE';
+ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN DEFAULT TRUE;
 ALTER TABLE pos_sales ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
 
 -- Platform Expansion: new tables
@@ -1180,6 +1339,8 @@ ALTER TABLE memberships ADD COLUMN IF NOT EXISTS auto_renew BOOLEAN DEFAULT FALS
 ALTER TABLE members ADD COLUMN IF NOT EXISTS family_group_id INTEGER;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
 ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
+ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS product_type VARCHAR(20) DEFAULT 'SINGLE';
+ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN DEFAULT TRUE;
 ALTER TABLE pos_sales ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
 
 -- Platform Expansion: new tables

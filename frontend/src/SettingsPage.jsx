@@ -46,6 +46,43 @@ const TABS = [
 
 const SETTINGS_GROUPS = ['Personal & Business', 'System', 'Customization', 'Advanced', 'Danger'];
 const SETTINGS_BOOTSTRAP_TIMEOUT_MS = 12000;
+const DEFAULT_AUTOMATION_SETTINGS = {
+  automation_enabled: true,
+  owner_staff_enabled: true,
+  member_push_enabled: true,
+  whatsapp_autopilot_enabled: false,
+  owner_digest_enabled: true,
+  leakage_detector_enabled: true,
+  staff_task_autopilot_enabled: true,
+  whatsapp_daily_limit: 25,
+  whatsapp_quiet_hours: { start: '21:00', end: '09:00' },
+  owner_staff_slots: { MORNING: true, AFTERNOON: true, EVENING: true },
+  member_slots: { MORNING: true, AFTERNOON: false, EVENING: true },
+  owner_staff_daily_limit: 3,
+  member_daily_limit: 50,
+  member_max_per_slot: 25,
+};
+
+const normalizeAutomationSettings = (value = {}) => ({
+  ...DEFAULT_AUTOMATION_SETTINGS,
+  ...(value && typeof value === 'object' ? value : {}),
+  owner_staff_slots: {
+    ...DEFAULT_AUTOMATION_SETTINGS.owner_staff_slots,
+    ...(value?.owner_staff_slots && typeof value.owner_staff_slots === 'object' ? value.owner_staff_slots : {}),
+  },
+  member_slots: {
+    ...DEFAULT_AUTOMATION_SETTINGS.member_slots,
+    ...(value?.member_slots && typeof value.member_slots === 'object' ? value.member_slots : {}),
+  },
+  whatsapp_quiet_hours: {
+    ...DEFAULT_AUTOMATION_SETTINGS.whatsapp_quiet_hours,
+    ...(value?.whatsapp_quiet_hours && typeof value.whatsapp_quiet_hours === 'object' ? value.whatsapp_quiet_hours : {}),
+  },
+  owner_staff_daily_limit: Math.min(3, Math.max(1, Number.parseInt(value?.owner_staff_daily_limit || DEFAULT_AUTOMATION_SETTINGS.owner_staff_daily_limit, 10) || 3)),
+  member_daily_limit: Math.min(500, Math.max(1, Number.parseInt(value?.member_daily_limit || DEFAULT_AUTOMATION_SETTINGS.member_daily_limit, 10) || 50)),
+  member_max_per_slot: Math.min(100, Math.max(1, Number.parseInt(value?.member_max_per_slot || DEFAULT_AUTOMATION_SETTINGS.member_max_per_slot, 10) || 25)),
+  whatsapp_daily_limit: Math.min(250, Math.max(1, Number.parseInt(value?.whatsapp_daily_limit || DEFAULT_AUTOMATION_SETTINGS.whatsapp_daily_limit, 10) || 25)),
+});
 
 const isTimedOutAxiosError = (error) => (
   axios.isAxiosError(error) && (
@@ -837,6 +874,17 @@ const loadRazorpayScript = () => {
   const [savingStaffTask, setSavingStaffTask] = useState(false);
   const [updatingStaffTaskId, setUpdatingStaffTaskId] = useState(null);
   const [deletingStaffTaskId, setDeletingStaffTaskId] = useState(null);
+  const [automationData, setAutomationData] = useState({
+    settings: DEFAULT_AUTOMATION_SETTINGS,
+    recent_owner_staff: [],
+    recent_member_campaigns: [],
+    recent_whatsapp_campaigns: [],
+    leakage_findings: [],
+    retention_watchlist: [],
+  });
+  const [automationLoading, setAutomationLoading] = useState(false);
+  const [automationSaving, setAutomationSaving] = useState(false);
+  const [automationRunning, setAutomationRunning] = useState(false);
 
   const headers = useMemo(() => ({ headers: { 'x-auth-token': token } }), [token]);
   const branchOptions = useMemo(
@@ -1382,6 +1430,64 @@ const loadRazorpayScript = () => {
     }
   }, [headers, token, toast]);
 
+  const loadAutomation = useCallback(async () => {
+    if (!token) return;
+    setAutomationLoading(true);
+    try {
+      const res = await axios.get('/api/settings/automation', headers);
+      const payload = res.data || {};
+      setAutomationData({
+        settings: normalizeAutomationSettings(payload.settings),
+        recent_owner_staff: Array.isArray(payload.recent_owner_staff) ? payload.recent_owner_staff : [],
+        recent_member_campaigns: Array.isArray(payload.recent_member_campaigns) ? payload.recent_member_campaigns : [],
+        recent_whatsapp_campaigns: Array.isArray(payload.recent_whatsapp_campaigns) ? payload.recent_whatsapp_campaigns : [],
+        leakage_findings: Array.isArray(payload.leakage_findings) ? payload.leakage_findings : [],
+        retention_watchlist: Array.isArray(payload.retention_watchlist) ? payload.retention_watchlist : [],
+      });
+    } catch (err) {
+      toast(err?.response?.data?.error || 'Failed to load automation settings.', 'error');
+    } finally {
+      setAutomationLoading(false);
+    }
+  }, [headers, token, toast]);
+
+  const updateAutomationSetting = useCallback((updater) => {
+    setAutomationData((prev) => ({
+      ...prev,
+      settings: normalizeAutomationSettings(typeof updater === 'function' ? updater(prev.settings) : updater),
+    }));
+  }, []);
+
+  const saveAutomationSettings = useCallback(async () => {
+    setAutomationSaving(true);
+    try {
+      const res = await axios.put('/api/settings/automation', {
+        automation_settings: normalizeAutomationSettings(automationData.settings),
+      }, headers);
+      setAutomationData((prev) => ({ ...prev, settings: normalizeAutomationSettings(res.data?.settings || prev.settings) }));
+      toast(res.data?.message || 'Automation settings saved.', 'success');
+    } catch (err) {
+      toast(err?.response?.data?.error || 'Failed to save automation settings.', 'error');
+    } finally {
+      setAutomationSaving(false);
+    }
+  }, [automationData.settings, headers, toast]);
+
+  const runAutomationNow = useCallback(async (slot = 'MORNING') => {
+    setAutomationRunning(true);
+    try {
+      const res = await axios.post('/api/settings/automation/run-now', { slot }, headers);
+      const summary = res.data?.summary || {};
+      const delivered = Number(summary.sent || 0) + Number(summary.whatsapp_messages_sent || 0) + Number(summary.staff_tasks_created || 0);
+      toast(`Automation run completed. ${Number(summary.sent || 0)} notification(s), ${Number(summary.whatsapp_messages_sent || 0)} WhatsApp, ${Number(summary.staff_tasks_created || 0)} task(s).`, delivered > 0 ? 'success' : 'warning');
+      await loadAutomation();
+    } catch (err) {
+      toast(err?.response?.data?.error || 'Failed to run automation now.', 'error');
+    } finally {
+      setAutomationRunning(false);
+    }
+  }, [headers, loadAutomation, toast]);
+
   const refreshMessagingTemplateState = useCallback(async ({ showLoader = true } = {}) => {
     await loadIntegrations({ refresh: true, showLoader });
     announceMessagingTemplateStateChanged();
@@ -1400,6 +1506,13 @@ const loadRazorpayScript = () => {
       loadPlatform();
     }
   }, [activeTab, integSubTab, isActive, isOwner, loadPlatform]);
+
+  useEffect(() => {
+    if (!isActive || !isOwner) return;
+    if (activeTab === 'automation') {
+      loadAutomation();
+    }
+  }, [activeTab, isActive, isOwner, loadAutomation]);
 
   const updateBranchCount = (value) => {
     const maxAllowed = usageLimits.branches || 25;
@@ -5110,7 +5223,230 @@ td{font-size:11.5px;padding:10px 8px;border:1px solid #bbb;text-align:center;fon
             </div>
           )}
 
-          {['automation', 'reports'].includes(activeTab) && (
+          {activeTab === 'automation' && (
+            <div className="space-y-5 animate-in fade-in duration-300">
+              <div className="rounded-[24px] border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-indigo-600 mb-2">
+                      <Zap size={18} />
+                      <span className="text-[11px] font-black uppercase tracking-[0.2em]">Smart Automation</span>
+                    </div>
+                    <h2 className="text-2xl font-black text-slate-900">GymVault Autopilot</h2>
+                    <p className="mt-1 text-sm font-medium text-slate-500 max-w-2xl">Runs renewal, due-payment, comeback, lead, collections, and owner action nudges automatically during gym-friendly time slots.</p>
+                  </div>
+                  <button type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, automation_enabled: !prev.automation_enabled }))} className={`w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-black transition-all ${automationData.settings.automation_enabled ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
+                    {automationData.settings.automation_enabled ? <ToggleRight size={20} /> : <ToggleLeft size={20} />}
+                    {automationData.settings.automation_enabled ? 'Automation On' : 'Automation Off'}
+                  </button>
+                </div>
+              </div>
+
+              {automationLoading ? (
+                <div className="rounded-2xl border border-slate-100 bg-white p-8 text-center text-sm font-bold text-slate-400">Loading automation...</div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5 space-y-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-black text-slate-900">Owner & Staff Nudges</h3>
+                          <p className="text-xs font-medium text-slate-500 mt-0.5">Daily action alerts inside GymVault and push notifications.</p>
+                        </div>
+                        <button type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, owner_staff_enabled: !prev.owner_staff_enabled }))} className="text-indigo-600">
+                          {automationData.settings.owner_staff_enabled ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {['MORNING', 'AFTERNOON', 'EVENING'].map((slot) => (
+                          <button key={slot} type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, owner_staff_slots: { ...prev.owner_staff_slots, [slot]: !prev.owner_staff_slots?.[slot] } }))} className={`px-3 py-2 rounded-xl text-xs font-black ${automationData.settings.owner_staff_slots?.[slot] ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500'}`}>{slot}</button>
+                        ))}
+                      </div>
+                      <label className="block text-xs font-black text-slate-500 uppercase tracking-wider">Daily Limit</label>
+                      <input type="number" min="1" max="3" value={automationData.settings.owner_staff_daily_limit} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, owner_staff_daily_limit: e.target.value }))} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                    </div>
+
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5 space-y-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-black text-slate-900">Member Reminders</h3>
+                          <p className="text-xs font-medium text-slate-500 mt-0.5">Automated renewal, pending-dues, and inactive-member reminders.</p>
+                        </div>
+                        <button type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, member_push_enabled: !prev.member_push_enabled }))} className="text-emerald-600">
+                          {automationData.settings.member_push_enabled ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {['MORNING', 'AFTERNOON', 'EVENING'].map((slot) => (
+                          <button key={slot} type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, member_slots: { ...prev.member_slots, [slot]: !prev.member_slots?.[slot] } }))} className={`px-3 py-2 rounded-xl text-xs font-black ${automationData.settings.member_slots?.[slot] ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-500'}`}>{slot}</button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-black text-slate-500 uppercase tracking-wider mb-1.5">Daily Limit</label>
+                          <input type="number" min="1" max="500" value={automationData.settings.member_daily_limit} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, member_daily_limit: e.target.value }))} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-black text-slate-500 uppercase tracking-wider mb-1.5">Per Slot</label>
+                          <input type="number" min="1" max="100" value={automationData.settings.member_max_per_slot} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, member_max_per_slot: e.target.value }))} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5 space-y-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-black text-slate-900">WhatsApp Autopilot</h3>
+                          <p className="text-xs font-medium text-slate-500 mt-0.5">Opt-in template sends with daily budget and quiet-hour guards.</p>
+                        </div>
+                        <button type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, whatsapp_autopilot_enabled: !prev.whatsapp_autopilot_enabled }))} className="text-orange-600">
+                          {automationData.settings.whatsapp_autopilot_enabled ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-black text-slate-500 uppercase tracking-wider mb-1.5">Daily Budget</label>
+                          <input type="number" min="1" max="250" value={automationData.settings.whatsapp_daily_limit} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, whatsapp_daily_limit: e.target.value }))} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-black text-slate-500 uppercase tracking-wider mb-1.5">Quiet From</label>
+                          <input type="time" value={automationData.settings.whatsapp_quiet_hours?.start || '21:00'} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, whatsapp_quiet_hours: { ...prev.whatsapp_quiet_hours, start: e.target.value } }))} className="w-full px-3 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-black text-slate-500 uppercase tracking-wider mb-1.5">Quiet Until</label>
+                          <input type="time" value={automationData.settings.whatsapp_quiet_hours?.end || '09:00'} onChange={(e) => updateAutomationSetting((prev) => ({ ...prev, whatsapp_quiet_hours: { ...prev.whatsapp_quiet_hours, end: e.target.value } }))} className="w-full px-3 py-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900" />
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-orange-50 border border-orange-100 px-4 py-3 flex items-start gap-2 text-xs font-bold text-orange-700">
+                        <MessageSquare size={15} className="mt-0.5 shrink-0" /> Uses only approved MSG91 WhatsApp templates and never runs unless this switch is on.
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5 space-y-3">
+                      <div>
+                        <h3 className="text-sm font-black text-slate-900">Owner Intelligence Engine</h3>
+                        <p className="text-xs font-medium text-slate-500 mt-0.5">Digest, leakage radar, and automatic staff tasks.</p>
+                      </div>
+                      {[
+                        ['owner_digest_enabled', 'Morning Digest', 'Daily owner snapshot for renewals, dues, leads, stock, suspicious entries, and payroll.'],
+                        ['leakage_detector_enabled', 'Revenue Leakage Detector', 'Finds money and operations gaps before they go stale.'],
+                        ['staff_task_autopilot_enabled', 'Staff Task Engine', 'Turns leakage signals into assigned staff tasks.'],
+                      ].map(([key, title, subtitle]) => (
+                        <button key={key} type="button" onClick={() => updateAutomationSetting((prev) => ({ ...prev, [key]: !prev[key] }))} className="w-full rounded-xl border border-slate-100 bg-slate-50 px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-100 transition-colors">
+                          <span>
+                            <span className="block text-sm font-black text-slate-800">{title}</span>
+                            <span className="block text-xs font-medium text-slate-500 mt-0.5">{subtitle}</span>
+                          </span>
+                          <span className={automationData.settings[key] ? 'text-emerald-600' : 'text-slate-400'}>{automationData.settings[key] ? <ToggleRight size={26} /> : <ToggleLeft size={26} />}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-3 sm:justify-between rounded-[22px] border border-slate-200 bg-white p-5">
+                    <div className="flex items-center gap-3 text-sm font-bold text-slate-600"><Bell size={18} className="text-indigo-500" /> Test one slot after saving, then check notifications and member push delivery logs.</div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <button type="button" onClick={() => runAutomationNow('MORNING')} disabled={automationRunning || automationSaving} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-black text-slate-700 hover:bg-slate-50 disabled:opacity-60"><RefreshCw size={16} /> Run Now</button>
+                      <button type="button" onClick={saveAutomationSettings} disabled={automationSaving || automationRunning} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-black text-white hover:bg-slate-800 disabled:opacity-60"><Save size={16} /> {automationSaving ? 'Saving...' : 'Save Automation'}</button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5">
+                      <div className="flex items-center justify-between gap-3 mb-3">
+                        <h3 className="text-sm font-black text-slate-900">Revenue Leakage</h3>
+                        <span className="rounded-lg bg-rose-50 text-rose-600 px-2 py-1 text-[10px] font-black">{automationData.leakage_findings.length}</span>
+                      </div>
+                      <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                        {automationData.leakage_findings.length === 0 ? <p className="text-sm font-bold text-slate-400 py-6 text-center">No leakage findings yet.</p> : automationData.leakage_findings.map((item) => (
+                          <div key={item.id} className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-sm font-black text-slate-800">{item.title}</p>
+                              <span className={`rounded-lg px-2 py-1 text-[10px] font-black ${String(item.severity).toUpperCase() === 'HIGH' ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'}`}>{item.severity}</span>
+                            </div>
+                            <p className="text-xs font-medium text-slate-500 mt-1">{item.message}</p>
+                            {Number(item.amount || 0) > 0 && <p className="text-xs font-black text-slate-700 mt-2">₹{Number(item.amount || 0).toLocaleString('en-IN')} at risk</p>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5">
+                      <div className="flex items-center justify-between gap-3 mb-3">
+                        <h3 className="text-sm font-black text-slate-900">Retention Watchlist</h3>
+                        <span className="rounded-lg bg-indigo-50 text-indigo-600 px-2 py-1 text-[10px] font-black">{automationData.retention_watchlist.length}</span>
+                      </div>
+                      <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                        {automationData.retention_watchlist.length === 0 ? <p className="text-sm font-bold text-slate-400 py-6 text-center">No members need retention action.</p> : automationData.retention_watchlist.map((member) => (
+                          <div key={member.id} className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <p className="text-sm font-black text-slate-800">{member.full_name}</p>
+                                <p className="text-xs font-medium text-slate-500 mt-1">{member.days_inactive} days inactive · {member.days_to_expiry} days to expiry</p>
+                              </div>
+                              <span className="rounded-lg bg-slate-900 text-white px-2 py-1 text-[10px] font-black">{member.retention_score}</span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-2 text-[10px] font-black uppercase tracking-wider">
+                              <span className="rounded-lg bg-white border border-slate-200 px-2 py-1 text-slate-500">{member.retention_tier}</span>
+                              {Number(member.amount_due || 0) > 0 && <span className="rounded-lg bg-rose-50 px-2 py-1 text-rose-600">₹{Number(member.amount_due || 0).toLocaleString('en-IN')} due</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5">
+                      <div className="flex items-center justify-between gap-3 mb-3">
+                        <h3 className="text-sm font-black text-slate-900">WhatsApp Autopilot</h3>
+                        <MessageSquare size={16} className="text-orange-500" />
+                      </div>
+                      <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                        {automationData.recent_whatsapp_campaigns.length === 0 ? <p className="text-sm font-bold text-slate-400 py-6 text-center">No automated WhatsApp sends yet.</p> : automationData.recent_whatsapp_campaigns.map((item, index) => (
+                          <div key={`${item.created_at}-${index}`} className="rounded-xl bg-slate-50 border border-slate-100 p-3 flex items-start justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-black text-slate-800">{item.template_key || item.automation_key}</p>
+                              <p className="text-xs font-medium text-slate-500 mt-1">{item.member_count || 0} members · {item.slot_key}</p>
+                            </div>
+                            <span className={`rounded-lg px-2 py-1 text-[10px] font-black ${String(item.status).toUpperCase() === 'SENT' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>{item.status}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5">
+                      <h3 className="text-sm font-black text-slate-900 mb-3">Recent Owner Actions</h3>
+                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        {automationData.recent_owner_staff.length === 0 ? <p className="text-sm font-bold text-slate-400 py-6 text-center">No owner nudges sent yet.</p> : automationData.recent_owner_staff.map((item, index) => (
+                          <div key={`${item.created_at}-${index}`} className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+                            <p className="text-sm font-black text-slate-800">{item.title}</p>
+                            <p className="text-xs font-medium text-slate-500 mt-1">{item.message}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="rounded-[22px] border border-slate-200 bg-white p-5">
+                      <h3 className="text-sm font-black text-slate-900 mb-3">Recent Member Reminders</h3>
+                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        {automationData.recent_member_campaigns.length === 0 ? <p className="text-sm font-bold text-slate-400 py-6 text-center">No member reminders sent yet.</p> : automationData.recent_member_campaigns.map((item, index) => (
+                          <div key={`${item.created_at}-${index}`} className="rounded-xl bg-slate-50 border border-slate-100 p-3 flex items-start justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-black text-slate-800">{item.title}</p>
+                              <p className="text-xs font-medium text-slate-500 mt-1">{item.member_count || 0} members · {item.slot_key}</p>
+                            </div>
+                            <span className="rounded-lg bg-emerald-100 text-emerald-700 px-2 py-1 text-[10px] font-black">{item.push_sent_count || 0} sent</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'reports' && (
             <div className="h-full flex flex-col items-center justify-center text-center pt-20 animate-in fade-in zoom-in-95 duration-500 max-w-3xl">
               <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center text-slate-300 mb-6 border-4 border-white shadow-xl">{(() => { const ActiveIcon = TABS.find(t => t.id === activeTab)?.icon; return ActiveIcon ? <ActiveIcon size={32} /> : null; })()}</div>
               <h2 className="text-2xl font-black text-slate-900 mb-2">Coming Soon</h2>

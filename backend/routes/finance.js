@@ -152,6 +152,9 @@ const posProductBody = strictBody([
     'category',
     'cost_price',
     'stock_qty',
+    'product_type',
+    'track_stock',
+    'bundle_items',
     'low_stock_threshold',
     'sku',
     'branch_id',
@@ -163,6 +166,9 @@ const posProductBody = strictBody([
         category: { type: 'string', maxLength: 60 },
         cost_price: { type: 'number', min: 0, max: 1000000 },
         stock_qty: { type: 'number', min: 0, max: 1000000 },
+        product_type: { type: 'string', enum: ['SINGLE', 'SERVICE', 'BUNDLE'], caseInsensitive: true },
+        track_stock: { type: 'boolean' },
+        bundle_items: { type: 'array', maxItems: 25 },
         low_stock_threshold: { type: 'number', min: 0, max: 1000000 },
         sku: { type: 'string', maxLength: 120 },
         branch_id: { type: 'string', maxLength: 60 },
@@ -174,6 +180,9 @@ const posProductUpdateBody = strictBody([
     'category',
     'cost_price',
     'stock_qty',
+    'product_type',
+    'track_stock',
+    'bundle_items',
     'low_stock_threshold',
     'sku',
     'is_active',
@@ -185,6 +194,9 @@ const posProductUpdateBody = strictBody([
         category: { type: 'string', maxLength: 60 },
         cost_price: { type: 'number', min: 0, max: 1000000 },
         stock_qty: { type: 'number', min: 0, max: 1000000 },
+        product_type: { type: 'string', enum: ['SINGLE', 'SERVICE', 'BUNDLE'], caseInsensitive: true },
+        track_stock: { type: 'boolean' },
+        bundle_items: { type: 'array', maxItems: 25 },
         low_stock_threshold: { type: 'number', min: 0, max: 1000000 },
         sku: { type: 'string', maxLength: 120 },
         is_active: { type: 'boolean' },
@@ -265,8 +277,25 @@ const optionalBranchBody = strictBody(['branch_id'], {
 });
 
 const gymId = (req) => { const v = Number.parseInt(req?.user?.gym_id ?? req?.user?.gymId, 10); return Number.isInteger(v) ? v : null; };
-const POS_ENABLED_PLANS = new Set(['growth', 'pro']);
 const posInt = (v, f = null) => { const p = Number.parseInt(v, 10); return Number.isInteger(p) && p > 0 ? p : f; };
+const normalizePosProductType = (value) => {
+    const normalized = String(value || 'SINGLE').trim().toUpperCase();
+    return ['SINGLE', 'SERVICE', 'BUNDLE'].includes(normalized) ? normalized : 'SINGLE';
+};
+const normalizePosTrackStock = (productType, value) => {
+    if (productType === 'SERVICE' || productType === 'BUNDLE') return false;
+    return typeof value === 'boolean' ? value : true;
+};
+const normalizeBundleItems = (items = []) => {
+    const quantities = new Map();
+    for (const item of Array.isArray(items) ? items : []) {
+        const productId = posInt(item?.product_id);
+        const quantity = posInt(item?.quantity);
+        if (!productId || !quantity) continue;
+        quantities.set(productId, (quantities.get(productId) || 0) + quantity);
+    }
+    return Array.from(quantities.entries()).map(([product_id, quantity]) => ({ product_id, quantity }));
+};
 const parseDateBoundary = (value, endExclusive = false) => {
     const normalized = String(value || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
@@ -313,29 +342,6 @@ const getFinancePeriodConfig = (value, fromValue, toValue) => {
     }
 
     return { key: 'all', label: 'All time', startAt: null, endAt: null };
-};
-
-const ensurePosPlanAccess = async (req, res, next) => {
-    try {
-        const gid = gymId(req);
-        const result = await pool.query(
-            `SELECT COALESCE(current_plan, 'basic') AS current_plan
-             FROM gyms
-             WHERE id = $1
-             LIMIT 1`,
-            [gid]
-        );
-
-        const currentPlan = String(result.rows[0]?.current_plan || 'basic').trim().toLowerCase();
-        if (!POS_ENABLED_PLANS.has(currentPlan)) {
-            return res.status(403).json({ error: 'POS is available on Growth and Pro plans only.' });
-        }
-
-        return next();
-    } catch (err) {
-        console.error('POS PLAN ACCESS ERROR:', err.message);
-        return res.status(500).json({ error: 'Failed to verify POS access.' });
-    }
 };
 
 const normalizeExpenseInput = (value = {}) => ({
@@ -532,6 +538,55 @@ const mapBranchRows = (rows = [], branchDirectory = [], columnName = 'branch_id'
         branch_name: getBranchName(branchDirectory, branchId),
     };
 });
+
+const serializePosProducts = async (products = [], branchDirectory = []) => {
+    const bundleIds = products
+        .filter((product) => normalizePosProductType(product.product_type) === 'BUNDLE')
+        .map((product) => Number(product.id));
+
+    const bundleItemMap = new Map();
+    if (bundleIds.length > 0) {
+        const bundleItems = await pool.query(
+            `SELECT bi.bundle_product_id, bi.component_product_id, bi.quantity,
+                    pp.name AS component_name, pp.stock_qty, pp.price, pp.cost_price, pp.track_stock
+             FROM pos_bundle_items bi
+             JOIN pos_products pp ON pp.id = bi.component_product_id AND pp.deleted_at IS NULL
+             WHERE bi.bundle_product_id = ANY($1::int[])
+             ORDER BY pp.name ASC`,
+            [bundleIds]
+        );
+        for (const item of bundleItems.rows) {
+            const list = bundleItemMap.get(Number(item.bundle_product_id)) || [];
+            list.push({
+                product_id: Number(item.component_product_id),
+                name: item.component_name,
+                quantity: Number(item.quantity || 1),
+                stock_qty: Number(item.stock_qty || 0),
+                price: Number(item.price || 0),
+                cost_price: Number(item.cost_price || 0),
+                track_stock: item.track_stock !== false,
+            });
+            bundleItemMap.set(Number(item.bundle_product_id), list);
+        }
+    }
+
+    return mapBranchRows(products, branchDirectory).map((product) => {
+        const productType = normalizePosProductType(product.product_type);
+        const bundleItems = bundleItemMap.get(Number(product.id)) || [];
+        const trackedComponents = bundleItems.filter((item) => item.track_stock);
+        const computedBundleStock = trackedComponents.length > 0
+            ? Math.min(...trackedComponents.map((item) => Math.floor(Number(item.stock_qty || 0) / Math.max(1, Number(item.quantity || 1)))))
+            : 0;
+
+        return {
+            ...product,
+            product_type: productType,
+            track_stock: normalizePosTrackStock(productType, product.track_stock),
+            stock_qty: productType === 'BUNDLE' ? computedBundleStock : Number(product.stock_qty || 0),
+            bundle_items: bundleItems,
+        };
+    });
+};
 
 const loadScopedRecordBranch = async (db, tableName, recordId, gymId) => {
     const result = await db.query(
@@ -1453,18 +1508,18 @@ router.put('/payroll/auto-config/:userId', requirePermission('payments:write'), 
 // ═══════════════════════════════════════════════════════════
 //   POS: Products
 // ═══════════════════════════════════════════════════════════
-router.get('/pos/products', requirePermission('payments:read'), ensurePosPlanAccess, async (req, res) => {
+router.get('/pos/products', requirePermission('payments:read'), async (req, res) => {
     try {
         const gid = gymId(req);
         const branchScope = await resolveBranchReadScope(pool, req);
         const params = [gid];
         const branchFilter = getBranchFilterSql(params, branchScope.branchId, 'branch_id');
         const result = await pool.query(
-            `SELECT id, name, category, price, cost_price, stock_qty, low_stock_threshold, branch_id
+            `SELECT id, name, category, price, cost_price, stock_qty, product_type, track_stock, low_stock_threshold, branch_id
              FROM pos_products
              WHERE gym_id=$1 AND deleted_at IS NULL${branchFilter}
              ORDER BY name ASC`, params);
-        return res.json(mapBranchRows(result.rows, branchScope.branchDirectory));
+        return res.json(await serializePosProducts(result.rows, branchScope.branchDirectory));
     } catch (err) {
         console.error('POS PRODUCTS:', err.message);
         if (err instanceof BranchAccessError) {
@@ -1474,30 +1529,69 @@ router.get('/pos/products', requirePermission('payments:read'), ensurePosPlanAcc
     }
 });
 
-router.post('/pos/products', requirePermission('payments:write'), ensurePosPlanAccess, posProductBody, async (req, res) => {
+router.post('/pos/products', requirePermission('payments:write'), posProductBody, async (req, res) => {
+    const client = await pool.connect();
     try {
         const gid = gymId(req);
         const { name, category, price, cost_price, stock_qty, low_stock_threshold, sku } = req.body || {};
         if (!name || !price) return res.status(400).json({ error: 'name and price required.' });
         const branchScope = await resolveBranchWriteScope(pool, req, req.body?.branch_id);
-        const result = await pool.query(
-            `INSERT INTO pos_products (gym_id, name, category, price, cost_price, stock_qty, low_stock_threshold, sku, branch_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-            [gid, String(name).trim(), String(category||'General').trim(), Number(price), Number(cost_price||0),
-             Number(stock_qty||0), Number(low_stock_threshold||5), String(sku||'').trim(), branchScope.branchId]);
+        const productType = normalizePosProductType(req.body?.product_type);
+        const trackStock = normalizePosTrackStock(productType, req.body?.track_stock);
+        const bundleItems = normalizeBundleItems(req.body?.bundle_items);
+        if (productType === 'BUNDLE' && bundleItems.length === 0) {
+            return res.status(400).json({ error: 'Bundle products need at least one component.' });
+        }
+
+        let normalizedCostPrice = Number(cost_price || 0);
+        if (productType === 'BUNDLE') {
+            const componentIds = bundleItems.map((item) => item.product_id);
+            const componentRes = await client.query(
+                `SELECT id, cost_price
+                 FROM pos_products
+                 WHERE id = ANY($1::int[]) AND gym_id = $2 AND branch_id = $3 AND deleted_at IS NULL AND COALESCE(product_type, 'SINGLE') <> 'BUNDLE'`,
+                [componentIds, gid, branchScope.branchId]
+            );
+            if (componentRes.rows.length !== componentIds.length) {
+                return res.status(400).json({ error: 'Bundle components must be active products in the same branch.' });
+            }
+            if (!normalizedCostPrice) {
+                const costs = new Map(componentRes.rows.map((item) => [Number(item.id), Number(item.cost_price || 0)]));
+                normalizedCostPrice = bundleItems.reduce((sum, item) => sum + ((costs.get(item.product_id) || 0) * item.quantity), 0);
+            }
+        }
+
+        await client.query('BEGIN');
+        const result = await client.query(
+            `INSERT INTO pos_products (gym_id, name, category, price, cost_price, stock_qty, product_type, track_stock, low_stock_threshold, sku, branch_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+            [gid, String(name).trim(), String(category||'General').trim(), Number(price), normalizedCostPrice,
+             trackStock ? Number(stock_qty||0) : 0, productType, trackStock, Number(low_stock_threshold||5), String(sku||'').trim(), branchScope.branchId]);
+
+        if (productType === 'BUNDLE') {
+            for (const item of bundleItems) {
+                await client.query(
+                    `INSERT INTO pos_bundle_items (gym_id, bundle_product_id, component_product_id, quantity)
+                     VALUES ($1, $2, $3, $4)`,
+                    [gid, result.rows[0].id, item.product_id, item.quantity]
+                );
+            }
+        }
 
         // Auto-log a POS Purchase expense when stock is bought
         const cp = Number(cost_price || 0);
-        const sq = Number(stock_qty || 0);
-        if (cp > 0 && sq > 0) {
+        const sq = trackStock ? Number(stock_qty || 0) : 0;
+        if (productType === 'SINGLE' && cp > 0 && sq > 0) {
             const totalCost = Math.round(cp * sq * 100) / 100;
             const productName = String(name).trim();
-            await pool.query(
+            await client.query(
                 `INSERT INTO expenses (gym_id, category, vendor, description, amount, bill_date, payment_mode, branch_id, created_by)
                  VALUES ($1, 'POS Purchase', 'Inventory', $2, $3, CURRENT_DATE, 'Cash', $4, $5)`,
                 [gid, `Stock purchase: ${productName} (${sq} units @ ₹${cp})`, totalCost, branchScope.branchId, req.user.id]
             );
         }
+
+        await client.query('COMMIT');
 
         return res.status(201).json({
             ...result.rows[0],
@@ -1505,15 +1599,18 @@ router.post('/pos/products', requirePermission('payments:write'), ensurePosPlanA
             branch_name: getBranchName(branchScope.branchDirectory, branchScope.branchId),
         });
     } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
         console.error('POS PRODUCT CREATE:', err.message);
         if (err instanceof BranchAccessError) {
             return res.status(err.statusCode).json({ error: err.message });
         }
         return res.status(500).json({ error: 'Failed' });
+    } finally {
+        client.release();
     }
 });
 
-router.put('/pos/products/:id', requirePermission('payments:write'), ensurePosPlanAccess, posProductUpdateBody, async (req, res) => {
+router.put('/pos/products/:id', requirePermission('payments:write'), posProductUpdateBody, async (req, res) => {
     try {
         const gid = gymId(req); const id = posInt(req.params.id);
         if (!id) return res.status(400).json({ error: 'Invalid id.' });
@@ -1523,37 +1620,87 @@ router.put('/pos/products/:id', requirePermission('payments:write'), ensurePosPl
 
         // Fetch old quantities before update to detect restock
         const oldProductRes = await pool.query(
-            `SELECT stock_qty, cost_price FROM pos_products WHERE id=$1 AND gym_id=$2 AND deleted_at IS NULL`,
+            `SELECT stock_qty, cost_price, product_type, track_stock FROM pos_products WHERE id=$1 AND gym_id=$2 AND deleted_at IS NULL`,
             [id, gid]);
         const oldProduct = oldProductRes.rows[0] || {};
 
         const branchScope = await resolveBranchWriteScope(pool, req, req.body?.branch_id === undefined ? existingBranchId : req.body?.branch_id);
-        const result = await pool.query(
-            `UPDATE pos_products SET name=$1, category=$2, price=$3, cost_price=$4, stock_qty=$5,
-             low_stock_threshold=$6, sku=$7, is_active=$8, branch_id=$9 WHERE id=$10 AND gym_id=$11 AND deleted_at IS NULL RETURNING *`,
-            [String(name||'').trim(), String(category||'General').trim(), Number(price||0), Number(cost_price||0),
-             Number(stock_qty||0), Number(low_stock_threshold||5), String(sku||'').trim(),
-             typeof is_active === 'boolean' ? is_active : true, branchScope.branchId, id, gid]);
-        if (!result.rows.length) return res.status(404).json({ error: 'Not found.' });
-
-        // Auto-log expense if stock was increased (restock)
-        const additionalQty = Number(stock_qty || 0) - Number(oldProduct.stock_qty || 0);
-        const cp = Number(cost_price || oldProduct.cost_price || 0);
-        if (additionalQty > 0 && cp > 0) {
-            const totalCost = Math.round(additionalQty * cp * 100) / 100;
-            const productName = String(name || '').trim();
-            await pool.query(
-                `INSERT INTO expenses (gym_id, category, vendor, description, amount, bill_date, payment_mode, branch_id, created_by)
-                 VALUES ($1, 'POS Purchase', 'Inventory', $2, $3, CURRENT_DATE, 'Cash', $4, $5)`,
-                [gid, `Restock: ${productName} (+${additionalQty} units @ ₹${cp})`, totalCost, branchScope.branchId, req.user.id]
-            );
+        const productType = normalizePosProductType(req.body?.product_type || oldProduct.product_type);
+        const trackStock = normalizePosTrackStock(productType, req.body?.track_stock ?? oldProduct.track_stock);
+        const bundleItems = normalizeBundleItems(req.body?.bundle_items);
+        if (productType === 'BUNDLE' && bundleItems.length === 0) {
+            return res.status(400).json({ error: 'Bundle products need at least one component.' });
         }
 
-        return res.json({
-            ...result.rows[0],
-            branch_id: branchScope.branchId,
-            branch_name: getBranchName(branchScope.branchDirectory, branchScope.branchId),
-        });
+        let normalizedCostPrice = Number(cost_price||0);
+        if (productType === 'BUNDLE') {
+            const componentIds = bundleItems.filter((item) => item.product_id !== id).map((item) => item.product_id);
+            const componentRes = await pool.query(
+                `SELECT id, cost_price
+                 FROM pos_products
+                 WHERE id = ANY($1::int[]) AND gym_id = $2 AND branch_id = $3 AND deleted_at IS NULL AND id <> $4 AND COALESCE(product_type, 'SINGLE') <> 'BUNDLE'`,
+                [componentIds, gid, branchScope.branchId, id]
+            );
+            if (componentRes.rows.length !== componentIds.length) {
+                return res.status(400).json({ error: 'Bundle components must be active non-bundle products in the same branch.' });
+            }
+            if (!normalizedCostPrice) {
+                const costs = new Map(componentRes.rows.map((item) => [Number(item.id), Number(item.cost_price || 0)]));
+                normalizedCostPrice = bundleItems.reduce((sum, item) => sum + ((costs.get(item.product_id) || 0) * item.quantity), 0);
+            }
+        }
+
+        const client = await pool.connect();
+        try {
+            await client.query('BEGIN');
+            const result = await client.query(
+                `UPDATE pos_products SET name=$1, category=$2, price=$3, cost_price=$4, stock_qty=$5, product_type=$6, track_stock=$7,
+                 low_stock_threshold=$8, sku=$9, is_active=$10, branch_id=$11 WHERE id=$12 AND gym_id=$13 AND deleted_at IS NULL RETURNING *`,
+                [String(name||'').trim(), String(category||'General').trim(), Number(price||0), normalizedCostPrice,
+                 trackStock ? Number(stock_qty||0) : 0, productType, trackStock, Number(low_stock_threshold||5), String(sku||'').trim(),
+                 typeof is_active === 'boolean' ? is_active : true, branchScope.branchId, id, gid]);
+            if (!result.rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ error: 'Not found.' });
+            }
+
+            await client.query('DELETE FROM pos_bundle_items WHERE gym_id=$1 AND bundle_product_id=$2', [gid, id]);
+            if (productType === 'BUNDLE') {
+                for (const item of bundleItems) {
+                    await client.query(
+                        `INSERT INTO pos_bundle_items (gym_id, bundle_product_id, component_product_id, quantity)
+                         VALUES ($1, $2, $3, $4)`,
+                        [gid, id, item.product_id, item.quantity]
+                    );
+                }
+            }
+
+            // Auto-log expense if stock was increased (restock)
+            const additionalQty = trackStock ? Number(stock_qty || 0) - Number(oldProduct.stock_qty || 0) : 0;
+            const cp = Number(cost_price || oldProduct.cost_price || 0);
+            if (productType === 'SINGLE' && additionalQty > 0 && cp > 0) {
+                const totalCost = Math.round(additionalQty * cp * 100) / 100;
+                const productName = String(name || '').trim();
+                await client.query(
+                    `INSERT INTO expenses (gym_id, category, vendor, description, amount, bill_date, payment_mode, branch_id, created_by)
+                     VALUES ($1, 'POS Purchase', 'Inventory', $2, $3, CURRENT_DATE, 'Cash', $4, $5)`,
+                    [gid, `Restock: ${productName} (+${additionalQty} units @ ₹${cp})`, totalCost, branchScope.branchId, req.user.id]
+                );
+            }
+
+            await client.query('COMMIT');
+
+            return res.json({
+                ...result.rows[0],
+                branch_id: branchScope.branchId,
+                branch_name: getBranchName(branchScope.branchDirectory, branchScope.branchId),
+            });
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
     } catch (err) {
         console.error('POS PRODUCT UPDATE:', err.message);
         if (err instanceof BranchAccessError) {
@@ -1563,7 +1710,7 @@ router.put('/pos/products/:id', requirePermission('payments:write'), ensurePosPl
     }
 });
 
-router.delete('/pos/products/:id', requirePermission('payments:write'), ensurePosPlanAccess, emptyFinanceBody, async (req, res) => {
+router.delete('/pos/products/:id', requirePermission('payments:write'), emptyFinanceBody, async (req, res) => {
     try {
         const gid = gymId(req); const id = posInt(req.params.id);
         if (!id) return res.status(400).json({ error: 'Invalid id.' });
@@ -1585,7 +1732,7 @@ router.delete('/pos/products/:id', requirePermission('payments:write'), ensurePo
 // ═══════════════════════════════════════════════════════════
 //   POS: Sales
 // ═══════════════════════════════════════════════════════════
-router.get('/pos/sales', requirePermission('payments:read'), ensurePosPlanAccess, async (req, res) => {
+router.get('/pos/sales', requirePermission('payments:read'), async (req, res) => {
     try {
         const gid = gymId(req);
         const branchScope = await resolveBranchReadScope(pool, req);
@@ -1608,7 +1755,7 @@ router.get('/pos/sales', requirePermission('payments:read'), ensurePosPlanAccess
     }
 });
 
-router.post('/pos/sales', requirePermission('payments:write'), ensurePosPlanAccess, posSaleBody, async (req, res) => {
+router.post('/pos/sales', requirePermission('payments:write'), posSaleBody, async (req, res) => {
     const client = await pool.connect();
     try {
         const gid = gymId(req);
@@ -1633,7 +1780,7 @@ router.post('/pos/sales', requirePermission('payments:write'), ensurePosPlanAcce
 
         await client.query('BEGIN');
         const lockedProductsRes = await client.query(
-            `SELECT id, name, price, stock_qty
+                        `SELECT id, name, price, stock_qty, product_type, track_stock
              FROM pos_products
              WHERE id = ANY($1::int[])
                AND gym_id = $2
@@ -1650,16 +1797,62 @@ router.post('/pos/sales', requirePermission('payments:write'), ensurePosPlanAcce
             return res.status(404).json({ error: `Product ${missingProductId} not found.` });
         }
 
-        const insufficientProductId = productIds.find((productId) => {
+        const requestedBundleIds = productIds.filter((productId) => normalizePosProductType(lockedProducts.get(productId)?.product_type) === 'BUNDLE');
+        const bundleItemMap = new Map();
+        if (requestedBundleIds.length > 0) {
+            const bundleItemsRes = await client.query(
+                `SELECT bi.bundle_product_id, bi.component_product_id, bi.quantity,
+                        pp.id, pp.name, pp.stock_qty, pp.track_stock
+                 FROM pos_bundle_items bi
+                 JOIN pos_products pp ON pp.id = bi.component_product_id
+                  AND pp.gym_id = $2
+                  AND pp.branch_id = $3
+                  AND pp.deleted_at IS NULL
+                 WHERE bi.gym_id = $2 AND bi.bundle_product_id = ANY($1::int[])
+                 FOR UPDATE OF pp`,
+                [requestedBundleIds, gid, branchScope.branchId]
+            );
+            for (const item of bundleItemsRes.rows) {
+                const list = bundleItemMap.get(Number(item.bundle_product_id)) || [];
+                list.push(item);
+                bundleItemMap.set(Number(item.bundle_product_id), list);
+                if (!lockedProducts.has(Number(item.component_product_id))) {
+                    lockedProducts.set(Number(item.component_product_id), item);
+                }
+            }
+
+            const emptyBundleId = requestedBundleIds.find((bundleId) => !(bundleItemMap.get(bundleId) || []).length);
+            if (emptyBundleId) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ error: `Bundle ${emptyBundleId} has no active components.` });
+            }
+        }
+
+        const stockRequirements = new Map();
+        for (const [productId, quantity] of requestedQuantities.entries()) {
             const product = lockedProducts.get(productId);
-            return Number(product?.stock_qty || 0) < (requestedQuantities.get(productId) || 0);
+            const productType = normalizePosProductType(product?.product_type);
+            if (productType === 'BUNDLE') {
+                for (const component of bundleItemMap.get(productId) || []) {
+                    if (component.track_stock === false) continue;
+                    const componentId = Number(component.component_product_id);
+                    stockRequirements.set(componentId, (stockRequirements.get(componentId) || 0) + (Number(component.quantity || 1) * quantity));
+                }
+            } else if (product.track_stock !== false) {
+                stockRequirements.set(productId, (stockRequirements.get(productId) || 0) + quantity);
+            }
+        }
+
+        const insufficientProductId = Array.from(stockRequirements.keys()).find((productId) => {
+            const product = lockedProducts.get(productId);
+            return Number(product?.stock_qty || 0) < (stockRequirements.get(productId) || 0);
         });
         if (insufficientProductId) {
             await client.query('ROLLBACK');
             return res.status(409).json({ error: `Insufficient stock for product ${insufficientProductId}.` });
         }
 
-        for (const [productId, quantity] of requestedQuantities.entries()) {
+        for (const [productId, quantity] of stockRequirements.entries()) {
             await client.query(
                 `UPDATE pos_products
                  SET stock_qty = stock_qty - $1
@@ -1716,7 +1909,7 @@ router.post('/pos/sales', requirePermission('payments:write'), ensurePosPlanAcce
 });
 
 // ── POS: Void Sale ──
-router.post('/pos/sales/:id/void', requirePermission('payments:write'), ensurePosPlanAccess, posVoidBody, async (req, res) => {
+router.post('/pos/sales/:id/void', requirePermission('payments:write'), posVoidBody, async (req, res) => {
     const client = await pool.connect();
     try {
         const gid = gymId(req);
@@ -1734,11 +1927,52 @@ router.post('/pos/sales/:id/void', requirePermission('payments:write'), ensurePo
         if (sale.rows[0].voided_at) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Sale already voided.' }); }
 
         // Restore stock
-        const items = await client.query(`SELECT product_id, quantity FROM pos_sale_items WHERE sale_id = $1`, [saleId]);
+        const items = await client.query(
+            `SELECT psi.product_id, psi.quantity, pp.product_type, pp.track_stock
+             FROM pos_sale_items psi
+             LEFT JOIN pos_products pp ON pp.id = psi.product_id AND pp.gym_id = $2
+             WHERE psi.sale_id = $1`,
+            [saleId, gid]
+        );
+        const restoreRequirements = new Map();
+        const bundleIds = items.rows
+            .filter((item) => normalizePosProductType(item.product_type) === 'BUNDLE')
+            .map((item) => Number(item.product_id));
+        const bundleItemMap = new Map();
+        if (bundleIds.length > 0) {
+            const bundleItems = await client.query(
+                `SELECT bi.bundle_product_id, bi.component_product_id, bi.quantity, pp.track_stock
+                 FROM pos_bundle_items bi
+                 JOIN pos_products pp ON pp.id = bi.component_product_id AND pp.gym_id = $2 AND pp.deleted_at IS NULL
+                 WHERE bi.gym_id = $2 AND bi.bundle_product_id = ANY($1::int[])`,
+                [bundleIds, gid]
+            );
+            for (const component of bundleItems.rows) {
+                const list = bundleItemMap.get(Number(component.bundle_product_id)) || [];
+                list.push(component);
+                bundleItemMap.set(Number(component.bundle_product_id), list);
+            }
+        }
+
         for (const item of items.rows) {
+            const productId = Number(item.product_id);
+            const quantity = Number(item.quantity || 0);
+            const productType = normalizePosProductType(item.product_type);
+            if (productType === 'BUNDLE') {
+                for (const component of bundleItemMap.get(productId) || []) {
+                    if (component.track_stock === false) continue;
+                    const componentId = Number(component.component_product_id);
+                    restoreRequirements.set(componentId, (restoreRequirements.get(componentId) || 0) + (Number(component.quantity || 1) * quantity));
+                }
+            } else if (item.track_stock !== false) {
+                restoreRequirements.set(productId, (restoreRequirements.get(productId) || 0) + quantity);
+            }
+        }
+
+        for (const [productId, quantity] of restoreRequirements.entries()) {
             await client.query(
                 `UPDATE pos_products SET stock_qty = stock_qty + $1 WHERE id = $2 AND gym_id = $3 AND deleted_at IS NULL`,
-                [item.quantity, item.product_id, gid]
+                [quantity, productId, gid]
             );
         }
 
@@ -1759,7 +1993,7 @@ router.post('/pos/sales/:id/void', requirePermission('payments:write'), ensurePo
 });
 
 // ── POS: Stock Adjustment ──
-router.post('/pos/products/:id/adjust-stock', requirePermission('payments:write'), ensurePosPlanAccess, posStockAdjustmentBody, async (req, res) => {
+router.post('/pos/products/:id/adjust-stock', requirePermission('payments:write'), posStockAdjustmentBody, async (req, res) => {
     try {
         const gid = gymId(req);
         const productId = posInt(req.params.id);
@@ -1788,13 +2022,15 @@ router.post('/pos/products/:id/adjust-stock', requirePermission('payments:write'
 });
 
 // ── POS: Low-Stock Products ──
-router.get('/pos/low-stock', requirePermission('payments:read'), ensurePosPlanAccess, async (req, res) => {
+router.get('/pos/low-stock', requirePermission('payments:read'), async (req, res) => {
     try {
         const gid = gymId(req);
         const result = await pool.query(
-            `SELECT id, name, category, stock_qty, low_stock_threshold, sku, branch_id
+                        `SELECT id, name, category, stock_qty, low_stock_threshold, sku, branch_id, product_type, track_stock
              FROM pos_products
              WHERE gym_id = $1 AND deleted_at IS NULL AND is_active = TRUE
+                             AND COALESCE(track_stock, TRUE) = TRUE
+                             AND COALESCE(product_type, 'SINGLE') = 'SINGLE'
                AND stock_qty <= low_stock_threshold
              ORDER BY stock_qty ASC`,
             [gid]
@@ -1809,7 +2045,7 @@ router.get('/pos/low-stock', requirePermission('payments:read'), ensurePosPlanAc
 // ═══════════════════════════════════════════════════════════
 //   POS: Analytics
 // ═══════════════════════════════════════════════════════════
-router.get('/pos/analytics', requirePermission('payments:read'), ensurePosPlanAccess, async (req, res) => {
+router.get('/pos/analytics', requirePermission('payments:read'), async (req, res) => {
     try {
         const gid = gymId(req);
         const branchScope = await resolveBranchReadScope(pool, req);
@@ -1831,10 +2067,10 @@ router.get('/pos/analytics', requirePermission('payments:read'), ensurePosPlanAc
                 branchParam),
             pool.query(
                 `SELECT
-                    COALESCE(SUM(price * stock_qty), 0)::NUMERIC AS stock_value,
-                    COALESCE(SUM(cost_price * stock_qty), 0)::NUMERIC AS stock_cost,
-                    COALESCE(COUNT(*) FILTER (WHERE stock_qty > 0 AND stock_qty <= low_stock_threshold), 0)::INTEGER AS low_stock_count,
-                    COALESCE(COUNT(*) FILTER (WHERE stock_qty = 0), 0)::INTEGER AS out_of_stock_count,
+                    COALESCE(SUM(price * stock_qty) FILTER (WHERE COALESCE(track_stock, TRUE) = TRUE AND COALESCE(product_type, 'SINGLE') = 'SINGLE'), 0)::NUMERIC AS stock_value,
+                    COALESCE(SUM(cost_price * stock_qty) FILTER (WHERE COALESCE(track_stock, TRUE) = TRUE AND COALESCE(product_type, 'SINGLE') = 'SINGLE'), 0)::NUMERIC AS stock_cost,
+                    COALESCE(COUNT(*) FILTER (WHERE COALESCE(track_stock, TRUE) = TRUE AND COALESCE(product_type, 'SINGLE') = 'SINGLE' AND stock_qty > 0 AND stock_qty <= low_stock_threshold), 0)::INTEGER AS low_stock_count,
+                    COALESCE(COUNT(*) FILTER (WHERE COALESCE(track_stock, TRUE) = TRUE AND COALESCE(product_type, 'SINGLE') = 'SINGLE' AND stock_qty = 0), 0)::INTEGER AS out_of_stock_count,
                     COALESCE(COUNT(*), 0)::INTEGER AS total_products
                  FROM pos_products WHERE gym_id = $1 AND deleted_at IS NULL${productBranchFilter}`,
                 branchParam),

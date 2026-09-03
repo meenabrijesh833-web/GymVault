@@ -57,6 +57,13 @@ const {
     serializeBillingConfig,
 } = require('../utils/platformSettings');
 const {
+    DEFAULT_AUTOMATION_SETTINGS,
+    ensureAutomationSchema,
+    mergeAutomationSettings,
+    normalizeAutomationSettings,
+    runAutomatedNotificationNudges,
+} = require('../../operations/jobs/notificationAutomation');
+const {
     ValidationError,
     ensureTrimmedString,
     ensureEmail,
@@ -118,6 +125,14 @@ const branchSettingsBody = strictBody(['city', 'branches_count', 'branch_directo
         branches_count: { type: 'integer', min: 1, max: 25 },
         branch_directory: { type: 'array', minItems: 1, maxItems: 25 },
     },
+});
+const automationSettingsBody = strictBody(['automation_settings'], {
+    requiredFields: ['automation_settings'],
+    fieldRules: { automation_settings: { type: 'object' } },
+});
+const automationRunBody = strictBody(['slot'], {
+    allowEmpty: true,
+    fieldRules: { slot: { type: 'string', enum: ['MORNING', 'AFTERNOON', 'EVENING'], caseInsensitive: true } },
 });
 const apiKeyBody = strictBody(['key_name', 'scopes'], {
     requiredFields: ['key_name', 'scopes'],
@@ -2365,6 +2380,147 @@ router.get('/platform', auth, async (req, res) => {
     } catch (err) {
         console.error('PLATFORM FETCH ERROR:', err.message);
         return res.status(500).json({ error: 'Server Error' });
+    }
+});
+
+router.get('/automation', auth, async (req, res) => {
+    try {
+        await ensureAutomationSchema();
+        const gymId = req.user.gym_id;
+        const [settingsRes, internalLogs, memberLogs, whatsappLogs, leakageFindings, retentionWatchlist] = await Promise.all([
+            pool.query(
+                `SELECT COALESCE(notification_automation_settings, '{}'::jsonb) AS notification_automation_settings
+                 FROM gyms
+                 WHERE id = $1
+                 LIMIT 1`,
+                [gymId]
+            ),
+            pool.query(
+                `SELECT automation_key, slot_key, title, message, push_sent_count, created_at
+                 FROM notification_automation_log
+                 WHERE gym_id = $1
+                 ORDER BY created_at DESC
+                 LIMIT 12`,
+                [gymId]
+            ),
+            pool.query(
+                `SELECT automation_key, slot_key, title, COUNT(*)::INTEGER AS member_count, COALESCE(SUM(push_sent_count), 0)::INTEGER AS push_sent_count, MAX(created_at) AS created_at
+                 FROM member_notification_automation_log
+                 WHERE gym_id = $1
+                 GROUP BY automation_key, slot_key, title, local_date
+                 ORDER BY MAX(created_at) DESC
+                 LIMIT 12`,
+                [gymId]
+            ),
+            pool.query(
+                `SELECT automation_key, slot_key, template_key, status, COUNT(*)::INTEGER AS member_count, MAX(created_at) AS created_at
+                 FROM member_whatsapp_automation_log
+                 WHERE gym_id = $1
+                 GROUP BY automation_key, slot_key, template_key, status, local_date
+                 ORDER BY MAX(created_at) DESC
+                 LIMIT 12`,
+                [gymId]
+            ),
+            pool.query(
+                `SELECT id, local_date, leakage_key, title, message, severity, amount, status, staff_task_id, created_at
+                 FROM revenue_leakage_findings
+                 WHERE gym_id = $1
+                 ORDER BY CASE WHEN status = 'OPEN' THEN 0 ELSE 1 END, created_at DESC
+                 LIMIT 12`,
+                [gymId]
+            ),
+            pool.query(
+                `WITH latest_membership AS (
+                    SELECT DISTINCT ON (ms.member_id)
+                        ms.member_id,
+                        ms.status,
+                        ms.end_date,
+                        p.name AS plan_name
+                    FROM memberships ms
+                    LEFT JOIN plans p ON p.id = ms.plan_id
+                    WHERE ms.gym_id = $1 AND ms.deleted_at IS NULL
+                    ORDER BY ms.member_id, ms.end_date DESC NULLS LAST, ms.created_at DESC
+                ), latest_due AS (
+                    SELECT DISTINCT ON (p.user_id)
+                        p.user_id,
+                        COALESCE(p.amount_due, 0) AS amount_due
+                    FROM payments p
+                    WHERE p.gym_id = $1 AND p.deleted_at IS NULL
+                    ORDER BY p.user_id, p.payment_date DESC NULLS LAST, p.id DESC
+                ), scored AS (
+                    SELECT
+                        m.id,
+                        m.full_name,
+                        m.phone,
+                        lm.plan_name,
+                        COALESCE(lm.status, 'UNKNOWN') AS membership_status,
+                        COALESCE((CURRENT_DATE - COALESCE(m.last_visit::date, m.created_at::date)), 0)::INTEGER AS days_inactive,
+                        COALESCE((lm.end_date - CURRENT_DATE), 999)::INTEGER AS days_to_expiry,
+                        COALESCE(ld.amount_due, 0)::NUMERIC(10, 2) AS amount_due
+                    FROM members m
+                    LEFT JOIN latest_membership lm ON lm.member_id = m.id
+                    LEFT JOIN latest_due ld ON ld.user_id = m.id
+                    WHERE m.gym_id = $1 AND m.deleted_at IS NULL
+                )
+                SELECT *,
+                    LEAST(100,
+                        (CASE WHEN days_inactive >= 30 THEN 40 WHEN days_inactive >= 14 THEN 28 WHEN days_inactive >= 7 THEN 15 ELSE 0 END) +
+                        (CASE WHEN amount_due > 0 THEN 25 ELSE 0 END) +
+                        (CASE WHEN days_to_expiry < 0 THEN 30 WHEN days_to_expiry <= 3 THEN 22 WHEN days_to_expiry <= 7 THEN 14 ELSE 0 END)
+                    )::INTEGER AS retention_score
+                FROM scored
+                WHERE days_inactive >= 7 OR amount_due > 0 OR days_to_expiry <= 7
+                ORDER BY retention_score DESC, amount_due DESC, days_inactive DESC, full_name ASC
+                LIMIT 12`,
+                [gymId]
+            ),
+        ]);
+
+        const settings = mergeAutomationSettings(DEFAULT_AUTOMATION_SETTINGS, settingsRes.rows[0]?.notification_automation_settings);
+        return res.json({
+            settings,
+            recent_owner_staff: internalLogs.rows,
+            recent_member_campaigns: memberLogs.rows,
+            recent_whatsapp_campaigns: whatsappLogs.rows,
+            leakage_findings: leakageFindings.rows,
+            retention_watchlist: retentionWatchlist.rows.map((member) => ({
+                ...member,
+                retention_tier: Number(member.retention_score || 0) >= 70 ? 'Critical' : Number(member.retention_score || 0) >= 40 ? 'Watch' : 'Nudge',
+            })),
+        });
+    } catch (err) {
+        console.error('AUTOMATION SETTINGS FETCH ERROR:', err.message);
+        return res.status(500).json({ error: 'Failed to load automation settings.' });
+    }
+});
+
+router.put('/automation', auth, automationSettingsBody, async (req, res) => {
+    try {
+        await ensureAutomationSchema();
+        const settings = normalizeAutomationSettings(req.body.automation_settings);
+        await pool.query(
+            `UPDATE gyms
+             SET notification_automation_settings = $2::jsonb
+             WHERE id = $1`,
+            [req.user.gym_id, JSON.stringify(settings)]
+        );
+        return res.json({ message: 'Automation settings saved.', settings });
+    } catch (err) {
+        console.error('AUTOMATION SETTINGS SAVE ERROR:', err.message);
+        return res.status(500).json({ error: 'Failed to save automation settings.' });
+    }
+});
+
+router.post('/automation/run-now', auth, automationRunBody, async (req, res) => {
+    try {
+        const summary = await runAutomatedNotificationNudges({
+            targetGymId: req.user.gym_id,
+            forceSlot: req.body?.slot || null,
+        });
+        return res.json({ message: 'Automation run completed.', summary });
+    } catch (err) {
+        console.error('AUTOMATION RUN NOW ERROR:', err.message);
+        return res.status(500).json({ error: 'Failed to run automation now.' });
     }
 });
 

@@ -32,6 +32,8 @@ const RFID_EVENT_MAX_AGE_MS = Number.parseInt(process.env.RFID_EVENT_MAX_AGE_MS 
 const RFID_EVENT_MAX_FUTURE_SKEW_MS = Number.parseInt(process.env.RFID_EVENT_MAX_FUTURE_SKEW_MS || '60000', 10);
 const ACCESS_ALERT_DEDUP_SECONDS = Number.parseInt(process.env.ATTENDANCE_ALERT_DEDUP_SECONDS || '120', 10);
 const ACCESS_ALERT_ROLES = ['OWNER', 'STAFF'];
+const SUSPICIOUS_DAILY_VISIT_THRESHOLD = Math.max(2, Number.parseInt(process.env.ATTENDANCE_SUSPICIOUS_DAILY_VISIT_THRESHOLD || '2', 10) || 2);
+const SUSPICIOUS_RAPID_REPEAT_MINUTES = Math.max(15, Number.parseInt(process.env.ATTENDANCE_SUSPICIOUS_RAPID_REPEAT_MINUTES || '120', 10) || 120);
 const DEFAULT_ATTENDANCE_MODE = 'STAFF';
 const DEFAULT_GYM_RADIUS_METERS = 200;
 const DEFAULT_BRANCH_SQL = `'${DEFAULT_BRANCH_ID}'`;
@@ -353,6 +355,14 @@ const notifyAccessPolicyBlockedAttempt = async ({ gym, member, policyName, reaso
     await notifyStaffAccessAlert({ gym_id: gym.id, title, message });
 };
 
+const notifySuspiciousAttendance = async ({ gym, member, signal }) => {
+    if (!signal?.isSuspicious) return;
+    const visitLabel = signal.visitCount === 1 ? 'visit' : 'visits';
+    const title = 'Suspicious Attendance Pattern';
+    const message = `${member.full_name} has ${signal.visitCount} ${visitLabel} today at ${gym.name}. ${signal.reason} Review this member's entry pattern.`;
+    await notifyStaffAccessAlert({ gym_id: gym.id, title, message, url: '/attendance' });
+};
+
 const DAY_CODE_MAP = {
     SUN: 'SUN',
     SUNDAY: 'SUN',
@@ -461,6 +471,46 @@ const evaluateAccessPolicy = async ({ gym_id, member, policy, allow_override, db
     }
 
     return null;
+};
+
+const buildSuspiciousAttendanceSignal = async ({ gym_id, member_id, db = pool }) => {
+    const localTime = await getGymLocalTimeContext(gym_id, db);
+    const visitsRes = await db.query(
+        `SELECT id, check_in_time
+         FROM attendance
+         WHERE gym_id = $1
+           AND member_id = $2
+           AND deleted_at IS NULL
+           AND DATE(check_in_time AT TIME ZONE $3) = $4::date
+         ORDER BY check_in_time DESC`,
+        [gym_id, member_id, localTime.timezone, localTime.localDate]
+    );
+
+    const previousVisits = visitsRes.rows;
+    const visitCount = previousVisits.length + 1;
+    const reasons = [];
+    let score = 0;
+
+    if (visitCount >= SUSPICIOUS_DAILY_VISIT_THRESHOLD) {
+        reasons.push(`${visitCount} check-ins recorded on the same day`);
+        score += Math.min(60, 30 + ((visitCount - SUSPICIOUS_DAILY_VISIT_THRESHOLD) * 10));
+    }
+
+    const lastVisitAt = previousVisits[0]?.check_in_time ? new Date(previousVisits[0].check_in_time) : null;
+    if (lastVisitAt && !Number.isNaN(lastVisitAt.getTime())) {
+        const minutesSinceLastVisit = Math.max(0, Math.round((Date.now() - lastVisitAt.getTime()) / 60000));
+        if (minutesSinceLastVisit <= SUSPICIOUS_RAPID_REPEAT_MINUTES) {
+            reasons.push(`repeat entry after ${minutesSinceLastVisit} minutes`);
+            score += 35;
+        }
+    }
+
+    return {
+        isSuspicious: reasons.length > 0,
+        reason: reasons.join('; '),
+        score: Math.min(100, score),
+        visitCount,
+    };
 };
 
 router.use(branchSchemaMiddleware);
@@ -654,11 +704,13 @@ const processAttendanceCheckin = async ({
         }
 
         const checkinStatus = isActiveMembership ? 'ALLOWED' : 'OVERRIDE';
+        const suspiciousSignal = await buildSuspiciousAttendanceSignal({ gym_id, member_id, db: client });
 
         const newRecord = await client.query(
             `INSERT INTO attendance
-             (gym_id, member_id, check_in_time, checkin_method, staff_user_id, checkin_status, was_override, notes, latitude, longitude, branch_id)
-             VALUES ($1, $2, NOW(), $3, $4, $5, $6, $7, $8, $9, $10)
+             (gym_id, member_id, check_in_time, checkin_method, staff_user_id, checkin_status, was_override, notes, latitude, longitude, branch_id,
+              is_suspicious, suspicious_reason, suspicious_score, suspicious_visit_count, suspicious_detected_at)
+             VALUES ($1, $2, NOW(), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, CASE WHEN $11 THEN NOW() ELSE NULL END)
              RETURNING *`,
             [
                 gym_id,
@@ -671,6 +723,10 @@ const processAttendanceCheckin = async ({
                 latitude ? parseFloat(latitude) : null,
                 longitude ? parseFloat(longitude) : null,
                 member.branch_id || DEFAULT_BRANCH_ID,
+                suspiciousSignal.isSuspicious,
+                suspiciousSignal.reason,
+                suspiciousSignal.score,
+                suspiciousSignal.visitCount,
             ]
         );
 
@@ -721,11 +777,15 @@ const processAttendanceCheckin = async ({
             [gym_id, member_id]
         ).catch(() => {});
 
+        void notifySuspiciousAttendance({ gym: gymConfig, member, signal: suspiciousSignal });
+
         return {
             message: checkinStatus === 'OVERRIDE' ? 'Check-in recorded with override.' : 'Check-in Successful!',
             details: newRecord.rows[0],
             member,
-            warning: checkinStatus === 'OVERRIDE' ? `Member is ${membershipStatus}. Override recorded.` : null,
+            warning: suspiciousSignal.isSuspicious
+                ? `Suspicious attendance flagged: ${suspiciousSignal.reason}.`
+                : (checkinStatus === 'OVERRIDE' ? `Member is ${membershipStatus}. Override recorded.` : null),
             gym: { id: gymConfig.id, name: gymConfig.name },
         };
     } catch (err) {
@@ -1552,6 +1612,10 @@ router.get('/today', auth, saasMiddleware, requirePermission('attendance:read'),
                 a.checkin_method,
                 a.checkin_status,
                 a.was_override,
+                COALESCE(a.is_suspicious, FALSE) AS is_suspicious,
+                COALESCE(a.suspicious_reason, '') AS suspicious_reason,
+                COALESCE(a.suspicious_score, 0)::INTEGER AS suspicious_score,
+                COALESCE(a.suspicious_visit_count, 0)::INTEGER AS suspicious_visit_count,
                 a.staff_user_id,
                 m.id         AS member_id,
                 m.full_name,
@@ -1745,6 +1809,10 @@ router.get('/feed', auth, saasMiddleware, requirePermission('attendance:read'), 
                 a.checkin_method,
                 a.checkin_status,
                 a.was_override,
+                COALESCE(a.is_suspicious, FALSE) AS is_suspicious,
+                COALESCE(a.suspicious_reason, '') AS suspicious_reason,
+                COALESCE(a.suspicious_score, 0)::INTEGER AS suspicious_score,
+                COALESCE(a.suspicious_visit_count, 0)::INTEGER AS suspicious_visit_count,
                 COALESCE(a.branch_id, m.branch_id, ${DEFAULT_BRANCH_SQL}) AS branch_id,
                 m.id AS member_id,
                 m.full_name,
@@ -1802,6 +1870,10 @@ router.get('/records', auth, saasMiddleware, requirePermission('attendance:read'
                 a.checkin_method,
                 a.checkin_status,
                 a.was_override,
+                COALESCE(a.is_suspicious, FALSE) AS is_suspicious,
+                COALESCE(a.suspicious_reason, '') AS suspicious_reason,
+                COALESCE(a.suspicious_score, 0)::INTEGER AS suspicious_score,
+                COALESCE(a.suspicious_visit_count, 0)::INTEGER AS suspicious_visit_count,
                 COALESCE(a.branch_id, m.branch_id, ${DEFAULT_BRANCH_SQL}) AS branch_id,
                 m.id AS member_id,
                 m.full_name AS member_name,

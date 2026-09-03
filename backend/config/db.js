@@ -864,10 +864,20 @@ const connectDB = async () => {
             ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_monthly_limit INTEGER DEFAULT 500;
             ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_per_campaign_limit INTEGER DEFAULT 50;
             ALTER TABLE gyms ADD COLUMN IF NOT EXISTS bulk_channels JSONB DEFAULT '{"whatsapp": true, "sms": false}'::jsonb;
+            ALTER TABLE gyms ADD COLUMN IF NOT EXISTS notification_automation_settings JSONB DEFAULT '{}'::jsonb;
+
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS is_suspicious BOOLEAN DEFAULT FALSE;
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_reason TEXT DEFAULT '';
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_score INTEGER DEFAULT 0;
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_visit_count INTEGER DEFAULT 0;
+            ALTER TABLE attendance ADD COLUMN IF NOT EXISTS suspicious_detected_at TIMESTAMPTZ;
 
             CREATE UNIQUE INDEX IF NOT EXISTS idx_gyms_messaging_whatsapp_number_unique
                 ON gyms (messaging_whatsapp_number)
                 WHERE messaging_whatsapp_number IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_attendance_suspicious_gym_time
+                ON attendance (gym_id, check_in_time DESC)
+                WHERE is_suspicious = TRUE;
         `);
         await pool.query(`
             CREATE TABLE IF NOT EXISTS gym_message_templates (
@@ -1214,11 +1224,22 @@ const connectDB = async () => {
                 price        DECIMAL(10,2) NOT NULL DEFAULT 0,
                 cost_price   DECIMAL(10,2) DEFAULT 0,
                 stock_qty    INTEGER DEFAULT 0,
+                product_type VARCHAR(20) DEFAULT 'SINGLE',
+                track_stock  BOOLEAN DEFAULT TRUE,
                 low_stock_threshold INTEGER DEFAULT 5,
                 sku          VARCHAR(60) DEFAULT '',
                 is_active    BOOLEAN DEFAULT TRUE,
                 deleted_at   TIMESTAMPTZ,
                 created_at   TIMESTAMPTZ DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS pos_bundle_items (
+                id                   SERIAL PRIMARY KEY,
+                gym_id               INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+                bundle_product_id    INTEGER REFERENCES pos_products(id) ON DELETE CASCADE,
+                component_product_id INTEGER REFERENCES pos_products(id) ON DELETE RESTRICT,
+                quantity             INTEGER NOT NULL DEFAULT 1,
+                created_at           TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (gym_id, bundle_product_id, component_product_id)
             );
             CREATE TABLE IF NOT EXISTS pos_sales (
                 id           SERIAL PRIMARY KEY,
@@ -1331,6 +1352,36 @@ const connectDB = async () => {
                 created_at       TIMESTAMPTZ DEFAULT NOW(),
                 UNIQUE (gym_id, member_id, local_date)
             );
+            CREATE TABLE IF NOT EXISTS member_whatsapp_automation_log (
+                id               SERIAL PRIMARY KEY,
+                gym_id           INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+                member_id        INTEGER REFERENCES members(id) ON DELETE CASCADE,
+                local_date       DATE NOT NULL,
+                slot_key         VARCHAR(30) NOT NULL,
+                automation_key   VARCHAR(60) NOT NULL,
+                template_key     VARCHAR(60) DEFAULT '',
+                status           VARCHAR(30) DEFAULT 'QUEUED',
+                message          TEXT DEFAULT '',
+                delivery_log_id  INTEGER,
+                created_at       TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (gym_id, member_id, local_date, automation_key)
+            );
+            CREATE TABLE IF NOT EXISTS revenue_leakage_findings (
+                id             SERIAL PRIMARY KEY,
+                gym_id         INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+                local_date     DATE NOT NULL,
+                leakage_key    VARCHAR(80) NOT NULL,
+                source_ref     VARCHAR(120) DEFAULT '',
+                title          VARCHAR(200) NOT NULL,
+                message        TEXT NOT NULL,
+                severity       VARCHAR(20) DEFAULT 'MEDIUM',
+                amount         NUMERIC(12, 2) DEFAULT 0,
+                status         VARCHAR(20) DEFAULT 'OPEN',
+                staff_task_id  INTEGER REFERENCES staff_tasks(id) ON DELETE SET NULL,
+                created_at     TIMESTAMPTZ DEFAULT NOW(),
+                resolved_at    TIMESTAMPTZ,
+                UNIQUE (gym_id, local_date, leakage_key, source_ref)
+            );
         `);
         await pool.query(`
             CREATE INDEX IF NOT EXISTS idx_member_documents_member ON member_documents(member_id);
@@ -1344,6 +1395,8 @@ const connectDB = async () => {
             CREATE INDEX IF NOT EXISTS idx_payroll_entries_gym_id ON payroll_entries(gym_id);
             CREATE INDEX IF NOT EXISTS idx_payroll_entries_user_id ON payroll_entries(user_id);
             CREATE INDEX IF NOT EXISTS idx_pos_products_gym_id ON pos_products(gym_id);
+            CREATE INDEX IF NOT EXISTS idx_pos_bundle_items_bundle ON pos_bundle_items(bundle_product_id);
+            CREATE INDEX IF NOT EXISTS idx_pos_bundle_items_component ON pos_bundle_items(component_product_id);
             CREATE INDEX IF NOT EXISTS idx_pos_sales_gym_id ON pos_sales(gym_id);
             CREATE INDEX IF NOT EXISTS idx_pos_sales_member_id ON pos_sales(member_id);
             CREATE INDEX IF NOT EXISTS idx_access_policies_gym_id ON access_policies(gym_id);
@@ -1360,6 +1413,8 @@ const connectDB = async () => {
             CREATE INDEX IF NOT EXISTS idx_notification_automation_log_created_at ON notification_automation_log(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_gym_date ON member_notification_automation_log(gym_id, local_date DESC);
             CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_member_date ON member_notification_automation_log(member_id, local_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_member_whatsapp_automation_log_gym_date ON member_whatsapp_automation_log(gym_id, local_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_revenue_leakage_findings_gym_date ON revenue_leakage_findings(gym_id, local_date DESC, status);
         `);
         await pool.query(`
             CREATE UNIQUE INDEX IF NOT EXISTS idx_members_rfid_tag_unique
@@ -1437,6 +1492,8 @@ const connectDB = async () => {
             ALTER TABLE members ADD COLUMN IF NOT EXISTS family_group_id INTEGER;
             ALTER TABLE leads ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
             ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
+            ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS product_type VARCHAR(20) DEFAULT 'SINGLE';
+            ALTER TABLE pos_products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN DEFAULT TRUE;
             ALTER TABLE pos_sales ADD COLUMN IF NOT EXISTS branch_id VARCHAR(60) DEFAULT '';
             ALTER TABLE pos_sales ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ;
             ALTER TABLE pos_sales ADD COLUMN IF NOT EXISTS voided_by INTEGER;

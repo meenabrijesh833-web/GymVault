@@ -16,6 +16,7 @@ import {
   Phone,
   RefreshCw,
   Sparkles,
+  Star,
   Ticket,
   Trash2,
   Upload,
@@ -1026,6 +1027,8 @@ export default function MemberSelfServiceHub({ member, token, onMemberChange }) 
   }, [dueContext?.razorpay?.payment_link, dueContext?.razorpay?.payment_link?.id, handleCheckDueStatus]);
 
   const currentMembership = dashboard?.membership || null;
+  const growth = dashboard?.growth || {};
+  const referralUrl = growth.referral_url ? new URL(growth.referral_url, window.location.origin).toString() : '';
   const paymentCapabilities = dashboard?.payment_capabilities || {
     online_enabled: false,
     channels: { razorpay: false, upi: false },
@@ -1082,6 +1085,64 @@ export default function MemberSelfServiceHub({ member, token, onMemberChange }) 
 
       {activeTab === 'overview' && (
         <div className="space-y-3">
+          <SectionShell
+            title="Member perks"
+            subtitle="Share your referral link, review your gym, and keep your membership streak moving."
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              <div className="rounded-[24px] border border-white/10 bg-white/5 px-4 py-4">
+                <div className="flex items-center gap-2 text-emerald-200">
+                  <Ticket size={17} />
+                  <p className="text-[10px] font-black uppercase tracking-[0.18em]">Referral Code</p>
+                </div>
+                <p className="text-white text-2xl font-black mt-2 break-all">{growth.referral_code || 'Ask reception'}</p>
+                <p className="text-slate-400 text-xs font-semibold mt-2">{growth.referral_reward_text || 'Bring a friend and unlock a gym reward.'}</p>
+                <button
+                  type="button"
+                  onClick={() => handleCopyCollectionValue(referralUrl, 'Referral link copied.')}
+                  disabled={!referralUrl || growth.referrals_enabled === false}
+                  className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500/16 px-4 py-3 text-xs font-black uppercase tracking-[0.16em] text-emerald-100 border border-emerald-400/20 disabled:opacity-50"
+                >
+                  <Copy size={14} /> Copy Link
+                </button>
+              </div>
+
+              <div className="rounded-[24px] border border-white/10 bg-white/5 px-4 py-4">
+                <div className="flex items-center gap-2 text-amber-200">
+                  <Star size={17} />
+                  <p className="text-[10px] font-black uppercase tracking-[0.18em]">Review Gym</p>
+                </div>
+                <p className="text-white text-lg font-black mt-2">Help others find {summaryMember.gym_name || 'your gym'}</p>
+                <p className="text-slate-400 text-xs font-semibold mt-2">{growth.review_prompt || 'Enjoying your gym? Share a quick review.'}</p>
+                <button
+                  type="button"
+                  onClick={() => window.open(growth.review_url, '_blank', 'noopener,noreferrer')}
+                  disabled={!growth.review_url || growth.reviews_enabled === false}
+                  className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-500/16 px-4 py-3 text-xs font-black uppercase tracking-[0.16em] text-amber-100 border border-amber-400/20 disabled:opacity-50"
+                >
+                  <ArrowUpRight size={14} /> Open Review
+                </button>
+              </div>
+
+              <div className="rounded-[24px] border border-white/10 bg-white/5 px-4 py-4">
+                <div className="flex items-center gap-2 text-indigo-200">
+                  <CheckCircle2 size={17} />
+                  <p className="text-[10px] font-black uppercase tracking-[0.18em]">Membership</p>
+                </div>
+                <p className="text-white text-2xl font-black mt-2">{currentMembership?.days_left ?? 0} days</p>
+                <p className="text-slate-400 text-xs font-semibold mt-2">{currentMembership?.plan_name || 'No active plan'} {currentMembership?.status ? `- ${currentMembership.status}` : ''}</p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('classes')}
+                  disabled={!canBookClasses}
+                  className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-500/16 px-4 py-3 text-xs font-black uppercase tracking-[0.16em] text-indigo-100 border border-indigo-400/20 disabled:opacity-50"
+                >
+                  <CalendarDays size={14} /> Book Class
+                </button>
+              </div>
+            </div>
+          </SectionShell>
+
           <SectionShell
             title="Renew membership"
             subtitle={currentMembership?.end_date

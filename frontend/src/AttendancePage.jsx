@@ -113,6 +113,15 @@ const statusBadge = (status) => {
   return 'bg-slate-100 text-slate-700';
 };
 
+const suspiciousBadge = (entry) => {
+  if (!entry?.is_suspicious) return null;
+  return (
+    <span title={entry.suspicious_reason || 'Suspicious attendance pattern'} className="px-2 py-1 rounded-full text-[10px] font-black bg-rose-100 text-rose-700 inline-flex items-center gap-1">
+      <AlertTriangle size={11} /> SUSPICIOUS
+    </span>
+  );
+};
+
 const formatDateTime = (value) => {
   if (!value) return '—';
   const date = new Date(value);
@@ -409,6 +418,10 @@ function AttendancePage({ appRuntime, isActive = true, onOpenRfidSetup, focusSec
         checkin_method: methodUsed,
         staff_name: detail.staff_name || currentUser?.full_name || currentUser?.name || null,
         was_override: Boolean(detail.was_override),
+        is_suspicious: Boolean(detail.is_suspicious),
+        suspicious_reason: detail.suspicious_reason || '',
+        suspicious_score: Number(detail.suspicious_score || 0),
+        suspicious_visit_count: Number(detail.suspicious_visit_count || 0),
         branch_id: detail.branch_id || member.branch_id || branchScopeValue || defaultBranchId,
       }, ...prev].slice(0, 25));
     }
@@ -1266,6 +1279,7 @@ function AttendancePage({ appRuntime, isActive = true, onOpenRfidSetup, focusSec
                     <div className="flex items-center gap-2 shrink-0 ml-3">
                       <span className={`px-2 py-1 rounded-full text-[10px] font-black ${methodBadge(entry.checkin_method)}`}>{entry.checkin_method}</span>
                       {entry.was_override ? <span className="px-2 py-1 rounded-full text-[10px] font-black bg-amber-100 text-amber-700">OVERRIDE</span> : null}
+                      {suspiciousBadge(entry)}
                     </div>
                   </div>
                 ))
@@ -1298,13 +1312,14 @@ function AttendancePage({ appRuntime, isActive = true, onOpenRfidSetup, focusSec
                       <th className="py-3 px-2">Plan</th>
                       <th className="py-3 px-2">Status</th>
                       <th className="py-3 px-2">Method</th>
+                      <th className="py-3 px-2">Tracking</th>
                       <th className="py-3 px-2">Staff</th>
                     </tr>
                   </thead>
                   <tbody>
                     {records.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-slate-400 font-bold">No records found for selected range.</td>
+                        <td colSpan={7} className="py-8 text-center text-slate-400 font-bold">No records found for selected range.</td>
                       </tr>
                     ) : (
                       records.map((row) => (
@@ -1314,6 +1329,14 @@ function AttendancePage({ appRuntime, isActive = true, onOpenRfidSetup, focusSec
                           <td className="py-3 px-2 font-semibold text-slate-700">{row.plan_name || '—'}</td>
                           <td className="py-3 px-2"><span className={`px-2 py-1 rounded-full text-[10px] font-black ${statusBadge(row.membership_status)}`}>{row.membership_status || 'UNPAID'}</span></td>
                           <td className="py-3 px-2"><span className={`px-2 py-1 rounded-full text-[10px] font-black ${methodBadge(row.checkin_method)}`}>{row.checkin_method}</span></td>
+                          <td className="py-3 px-2">
+                            {row.is_suspicious ? (
+                              <div className="space-y-1">
+                                {suspiciousBadge(row)}
+                                <p className="text-[11px] font-semibold text-rose-600 max-w-[220px]">{row.suspicious_reason || `${row.suspicious_visit_count || 2} visits today`}</p>
+                              </div>
+                            ) : <span className="text-xs font-bold text-slate-400">Normal</span>}
+                          </td>
                           <td className="py-3 px-2 font-semibold text-slate-600">{row.staff_name || 'System'}</td>
                         </tr>
                       ))

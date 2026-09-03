@@ -23,12 +23,13 @@ import {
   LayoutDashboard, Users, Layers, CreditCard,
   ClipboardCheck, BarChart3, Settings, LogOut, Lock, Bell, User, LifeBuoy,
   Dumbbell,
-  Target, MoreHorizontal, CalendarDays, Building2, ChevronDown
+  Target, MoreHorizontal, CalendarDays, Building2, ChevronDown, TrendingUp
 } from 'lucide-react';
 
 const DashboardPage = lazyWithRecovery('dashboard', () => import('./DashboardPage'));
 const MembersPage = lazyWithRecovery('members', () => import('./MembersPage'));
 const LeadsPage = lazyWithRecovery('leads', () => import('./LeadsPage'));
+const GrowthPage = lazyWithRecovery('growth', () => import('./GrowthPage'));
 const PlansPage = lazyWithRecovery('plans', () => import('./PlansPage'));
 const PaymentsPage = lazyWithRecovery('payments', () => import('./PaymentsPage'));
 const AttendancePage = lazyWithRecovery('attendance', () => import('./AttendancePage'));
@@ -38,11 +39,13 @@ const InsightsPage = lazyWithRecovery('insights', () => import('./InsightsPage')
 const SettingsPage = lazyWithRecovery('settings', () => import('./SettingsPage'));
 const HelpSupportPage = lazyWithRecovery('help-support', () => import('./HelpSupportPage'));
 const StaffDashboard = lazyWithRecovery('staff-dashboard', () => import('./StaffDashboard'));
+const PublicGymPage = lazyWithRecovery('public-gym', () => import('./PublicGymPage'));
 
 const PAGE_COMPONENTS = {
   Dashboard: DashboardPage,
   Members: MembersPage,
   Leads: LeadsPage,
+  Growth: GrowthPage,
   Plans: PlansPage,
   Payments: PaymentsPage,
   Attendance: AttendancePage,
@@ -67,6 +70,7 @@ const NAV_ITEMS = [
   { name: 'Dashboard',  icon: LayoutDashboard },
   { name: 'Members',    icon: Users           },
   { name: 'Leads',      icon: Target          },
+  { name: 'Growth',     icon: TrendingUp      },
   { name: 'Plans',      icon: Layers          },
   { name: 'Payments',   icon: CreditCard      },
   { name: 'Attendance', icon: ClipboardCheck  },
@@ -85,6 +89,7 @@ const PAGE_PERMISSIONS = {
   Dashboard: null,
   Members: 'members:read',
   Leads: 'members:read',
+  Growth: 'owner:only',
   Plans: 'plans:read',
   Payments: 'payments:read',
   Attendance: 'attendance:read',
@@ -431,6 +436,8 @@ function App() {
   const pathname = String(window.location.pathname || '/');
   const normalizedPathname = pathname.replace(/\/+$/, '') || '/';
   const isHQ = normalizedPathname === '/hq-admin' || normalizedPathname.startsWith('/hq-admin/');
+  const publicGymSlug = normalizedPathname.startsWith('/g/') ? normalizedPathname.split('/')[2] || '' : '';
+  const isPublicGymPage = Boolean(publicGymSlug);
   const legalPageKind = normalizedPathname === '/terms'
     ? 'terms'
     : normalizedPathname === '/privacy' ? 'privacy' : '';
@@ -449,7 +456,7 @@ function App() {
   const [branchDirectory, setBranchDirectory] = useState([]);
   const [operationsBranchId, setOperationsBranchId] = useState('');
   const [branchScopeLoading, setBranchScopeLoading] = useState(false);
-  const [isAuthChecking, setIsAuthChecking] = useState(!isHQ);
+  const [isAuthChecking, setIsAuthChecking] = useState(!isHQ && !isPublicGymPage);
   const [authUiErrorCode, setAuthUiErrorCode] = useState('');
   const [isSuspended, setIsSuspended] = useState(false); 
   const [renewMode, setRenewMode] = useState(false);
@@ -591,7 +598,7 @@ function App() {
   const oauthBootstrapTokenRef = useRef('');
   const [authCheckBump, setAuthCheckBump] = useState(0);
   useEffect(() => {
-    if (isHQ) return;
+    if (isHQ || isPublicGymPage) return;
     const currentPath = (String(window.location.pathname || '/').replace(/\/+$/, '') || '/');
     const params   = new URLSearchParams(window.location.search);
     const authSource = params.get('auth_source');
@@ -620,11 +627,11 @@ function App() {
     oauthCookiePending.current = true;
     setAuthCheckBump((n) => n + 1);
     window.history.replaceState({}, '', '/dashboard');
-  }, [isHQ, stabilizeViewportAfterAuth]);
+  }, [isHQ, isPublicGymPage, stabilizeViewportAfterAuth]);
 
   // Native app: Google OAuth returns via a custom-scheme deep link instead of a web redirect.
   useEffect(() => {
-    if (isHQ) return undefined;
+    if (isHQ || isPublicGymPage) return undefined;
     return registerNativeAuthListener({
       onBootstrapToken: (nativeToken) => {
         oauthBootstrapTokenRef.current = nativeToken;
@@ -661,14 +668,14 @@ function App() {
         toastRef.current?.(messages[code] || 'Google sign-in failed. Please try again.', 'error');
       },
     });
-  }, [isHQ]);
+  }, [isHQ, isPublicGymPage]);
 
   const getPageVisibility = useCallback((pageName) => (
     currentPage === pageName ? 'gv-page-fade' : 'hidden'
   ), [currentPage]);
 
   useEffect(() => {
-    if (isHQ) {
+    if (isHQ || isPublicGymPage) {
       document.documentElement.classList.remove('gv-splash-active');
       return;
     }
@@ -678,7 +685,7 @@ function App() {
     return () => {
       document.documentElement.classList.remove('gv-splash-active');
     };
-  }, [showSplash, isHQ]);
+  }, [showSplash, isHQ, isPublicGymPage]);
 
   const clearAuthState = useCallback(({ redirectToLogin = true } = {}) => {
     clearSessionToken();
@@ -706,14 +713,14 @@ function App() {
     setIsAuthChecking(false);
     branchBroadcastStateRef.current = { initialized: false, lastBranchId: '' };
 
-    if (redirectToLogin && !isHQ) {
+    if (redirectToLogin && !isHQ && !isPublicGymPage) {
       setShowSignup(false);
       const currentPath = (String(window.location.pathname || '/').replace(/\/+$/, '') || '/');
       if (currentPath !== '/login') {
         window.history.pushState({}, '', '/login');
       }
     }
-  }, [isHQ]);
+  }, [isHQ, isPublicGymPage]);
 
   const handleLogout = useCallback(async ({ redirectToLogin = true, skipServerLogout = false } = {}) => {
     if (!skipServerLogout) {
@@ -763,7 +770,7 @@ function App() {
   const isMoreActive = !mobilePrimary.includes(currentPage);
 
   useEffect(() => {
-    if (isHQ) {
+    if (isHQ || isPublicGymPage) {
       setIsAuthChecking(false);
       return undefined;
     }
@@ -891,10 +898,10 @@ function App() {
       cancelled = true;
       clearTimeout(authFallbackTimer);
     };
-  }, [token, isHQ, clearAuthState, authCheckBump]);
+  }, [token, isHQ, isPublicGymPage, clearAuthState, authCheckBump]);
 
   useEffect(() => {
-    if (isHQ || !token || String(currentUser?.role || '').toUpperCase() !== 'OWNER') return undefined;
+    if (isHQ || isPublicGymPage || !token || String(currentUser?.role || '').toUpperCase() !== 'OWNER') return undefined;
 
     let cancelled = false;
     axios.get('/api/settings/preferences', { headers: { 'x-auth-token': token } })
@@ -910,10 +917,10 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [token, isHQ, currentUser?.role]);
+  }, [token, isHQ, isPublicGymPage, currentUser?.role]);
 
   useEffect(() => {
-    if (isHQ || !token || !currentUser) {
+    if (isHQ || isPublicGymPage || !token || !currentUser) {
       setBranchDirectory([]);
       setOperationsBranchId('');
       setBranchScopeLoading(false);
@@ -955,10 +962,10 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [token, isHQ, currentUser, readStoredOperationsBranchId, applyBranchDirectoryState]);
+  }, [token, isHQ, isPublicGymPage, currentUser, readStoredOperationsBranchId, applyBranchDirectoryState]);
 
   useEffect(() => {
-    if (isHQ || !token || !currentUser) {
+    if (isHQ || isPublicGymPage || !token || !currentUser) {
       return undefined;
     }
 
@@ -978,16 +985,16 @@ function App() {
     return () => {
       window.removeEventListener('gymvault:branches-configured', handleBranchesConfigured);
     };
-  }, [token, isHQ, currentUser, applyBranchDirectoryState, readStoredOperationsBranchId]);
+  }, [token, isHQ, isPublicGymPage, currentUser, applyBranchDirectoryState, readStoredOperationsBranchId]);
 
   useEffect(() => {
-    if (isHQ) return;
+    if (isHQ || isPublicGymPage) return;
     if (!token) return;
     if (canAccessPage(currentPage)) return;
 
     const firstAllowed = availableNavItems[0]?.name || 'Help & Support';
     setCurrentPage(firstAllowed);
-  }, [currentPage, availableNavItems, canAccessPage, token, isHQ]);
+  }, [currentPage, availableNavItems, canAccessPage, token, isHQ, isPublicGymPage]);
 
   useEffect(() => {
     setShowMobileMoreNav(false);
@@ -1003,7 +1010,7 @@ function App() {
   const [unreadCount, setUnreadCount] = useState(0);
 
   const fetchNotifications = useCallback(async () => {
-    if (!token || isHQ || isSuspended) return;
+    if (!token || isHQ || isPublicGymPage || isSuspended) return;
     try {
       const res = await axios.get('/api/notifications', {
         headers: { 'x-auth-token': token },
@@ -1014,25 +1021,25 @@ function App() {
     } catch (err) {
       reportClientError('Notifications fetch', err);
     }
-  }, [token, isHQ, isSuspended]);
+  }, [token, isHQ, isPublicGymPage, isSuspended]);
 
   useEffect(() => {
     fetchNotifications();
   }, [fetchNotifications]);
 
   useEffect(() => {
-    if (!token || isHQ || isSuspended) return undefined;
+    if (!token || isHQ || isPublicGymPage || isSuspended) return undefined;
 
     const intervalId = setInterval(() => {
       fetchNotifications();
     }, 30000);
 
     return () => clearInterval(intervalId);
-  }, [fetchNotifications, token, isHQ, isSuspended]);
+  }, [fetchNotifications, token, isHQ, isPublicGymPage, isSuspended]);
 
   // ── Web Push Subscribe ─────────────────────────────────────────────────────
   useEffect(() => {
-    if (isHQ || !token || isSuspended) return;
+    if (isHQ || isPublicGymPage || !token || isSuspended) return;
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
     if (Notification.permission === 'denied') return;
 
@@ -1083,7 +1090,7 @@ function App() {
     })();
 
     return () => { cancelled = true; };
-  }, [token, isHQ, isSuspended]);
+  }, [token, isHQ, isPublicGymPage, isSuspended]);
 
   const handleMarkAllAsRead = async () => {
     try {
@@ -1098,7 +1105,7 @@ function App() {
 
 
   useEffect(() => {
-    if (isHQ) return undefined;
+    if (isHQ || isPublicGymPage) return undefined;
 
     const handleAuthInvalid = (event) => {
       const message = String(event?.detail?.message || 'Session expired. Please login again.').trim();
@@ -1126,7 +1133,7 @@ function App() {
       window.removeEventListener('gymvault:auth-invalid', handleAuthInvalid);
       window.removeEventListener('gymvault:api-error', handleApiError);
     };
-  }, [handleLogout, isHQ]);
+  }, [handleLogout, isHQ, isPublicGymPage]);
 
   useEffect(() => {
     const shouldReportRuntimeIssue = (key) => {
@@ -1205,7 +1212,7 @@ function App() {
 
   // Re-check subscription after a renewal so the lock lifts automatically.
   const recheckSubscription = useCallback(async () => {
-    if (!token || isHQ) return;
+    if (!token || isHQ || isPublicGymPage) return;
     try {
       const res = await axios.get('/api/auth/me', { headers: { 'x-auth-token': token }, timeout: 8000 });
       if (res.data?.user) {
@@ -1228,7 +1235,7 @@ function App() {
     } catch (_err) {
       // Ignore; the periodic checks will reconcile status.
     }
-  }, [token, isHQ]);
+  }, [token, isHQ, isPublicGymPage]);
 
   useEffect(() => {
     const handleRenewed = () => { recheckSubscription(); };
@@ -1423,17 +1430,17 @@ function App() {
   );
 
   useEffect(() => {
-    if (isHQ) {
+    if (isHQ || isPublicGymPage) {
       setShowSplash(false);
       return;
     }
     const t1 = setTimeout(() => setSplashExiting(true), 420);
     const t2 = setTimeout(() => setShowSplash(false), 760);
     return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, [isHQ]);
+  }, [isHQ, isPublicGymPage]);
 
   useEffect(() => {
-    if (isHQ || token) return undefined;
+    if (isHQ || isPublicGymPage || token) return undefined;
 
     const syncAuthRoute = () => {
       const currentPath = (String(window.location.pathname || '/').replace(/\/+$/, '') || '/');
@@ -1443,18 +1450,18 @@ function App() {
     syncAuthRoute();
     window.addEventListener('popstate', syncAuthRoute);
     return () => window.removeEventListener('popstate', syncAuthRoute);
-  }, [isHQ, token]);
+  }, [isHQ, isPublicGymPage, token]);
 
   useEffect(() => {
-    if (isHQ) return;
+    if (isHQ || isPublicGymPage) return;
     if (token && (window.location.pathname === '/login' || window.location.pathname === '/signup')) {
       window.history.pushState({}, '', '/dashboard');
       setCurrentPage('Dashboard');
     }
-  }, [token, isHQ]);
+  }, [token, isHQ, isPublicGymPage]);
 
   const fetchDashboard = useCallback(async () => {
-    if (!token || isHQ || isSuspended || currentUser?.role !== 'OWNER') return;
+    if (!token || isHQ || isPublicGymPage || isSuspended || currentUser?.role !== 'OWNER') return;
     try {
       const params = {};
       if (branchScopeValue) params.branch_id = branchScopeValue;
@@ -1494,14 +1501,14 @@ function App() {
         toastRef.current?.('Dashboard stats are temporarily unavailable. Showing basic view.', 'warning');
       }
     }
-  }, [token, isHQ, isSuspended, currentUser?.role, branchScopeValue]);
+  }, [token, isHQ, isPublicGymPage, isSuspended, currentUser?.role, branchScopeValue]);
 
   useEffect(() => {
     if (currentPage === 'Dashboard' && !isSuspended && currentUser?.role === 'OWNER') fetchDashboard();
   }, [currentPage, isSuspended, currentUser?.role, fetchDashboard]);
 
   useEffect(() => {
-    if (!token || isHQ || isSuspended || currentUser?.role !== 'OWNER' || currentPage !== 'Dashboard') {
+    if (!token || isHQ || isPublicGymPage || isSuspended || currentUser?.role !== 'OWNER' || currentPage !== 'Dashboard') {
       return;
     }
 
@@ -1510,10 +1517,10 @@ function App() {
     }, 45000);
 
     return () => clearInterval(intervalId);
-  }, [token, isHQ, isSuspended, currentUser?.role, currentPage, fetchDashboard]);
+  }, [token, isHQ, isPublicGymPage, isSuspended, currentUser?.role, currentPage, fetchDashboard]);
 
   useEffect(() => {
-    if (!token || isHQ || isSuspended || currentUser?.role !== 'OWNER' || currentPage !== 'Dashboard' || stats) {
+    if (!token || isHQ || isPublicGymPage || isSuspended || currentUser?.role !== 'OWNER' || currentPage !== 'Dashboard' || stats) {
       return;
     }
 
@@ -1532,10 +1539,18 @@ function App() {
     }, 7000);
 
     return () => clearTimeout(fallbackTimer);
-  }, [token, isHQ, isSuspended, currentUser, currentPage, stats]);
+  }, [token, isHQ, isPublicGymPage, isSuspended, currentUser, currentPage, stats]);
 
   if (legalPageKind) {
     return <LegalPage kind={legalPageKind} />;
+  }
+
+  if (isPublicGymPage) {
+    return (
+      <Suspense fallback={<PageLoader className="min-h-screen" label="Loading gym page" />}>
+        <PublicGymPage slug={publicGymSlug} />
+      </Suspense>
+    );
   }
 
   if (isHQ) {
@@ -1972,6 +1987,17 @@ function App() {
                 <PageErrorBoundary pageName="Leads" onGoHome={() => navigateTo('Dashboard')}>
                   <Suspense fallback={renderPageLoader('Leads')}>
                     <LeadsPage appRuntime={appRuntime} canManage={hasPermission('members:write')} />
+                  </Suspense>
+                </PageErrorBoundary>
+              )}
+            </div>
+
+            {/* Growth */}
+            <div className={`max-w-[1400px] mx-auto w-full p-4 desktop:p-6 lg:p-8 app-main-scroll ${getPageVisibility('Growth')}`}>
+              {currentPage === 'Growth' && (
+                <PageErrorBoundary pageName="Growth" onGoHome={() => navigateTo('Dashboard')}>
+                  <Suspense fallback={renderPageLoader('Growth')}>
+                    <GrowthPage appRuntime={appRuntime} />
                   </Suspense>
                 </PageErrorBoundary>
               )}

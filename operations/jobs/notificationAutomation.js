@@ -1,6 +1,12 @@
 const { pool } = require('../../backend/config/db');
 const { getGymTimezone, DEFAULT_GYM_TIMEZONE } = require('../../backend/utils/gymTime');
 const { sendPushToGym, sendPushToUsers } = require('../../backend/routes/push');
+const { buildTemplateBodyVariables, normalizeLocalIndianPhone } = require('../../backend/utils/msg91');
+const {
+    ensureWhatsAppDeliverySchema,
+    getRecentMetaSuppressionRecipients,
+    sendTrackedWhatsAppTemplate,
+} = require('../../backend/utils/whatsappDelivery');
 
 const AUTOMATION_SLOTS = [
     { key: 'MORNING', startHour: 9, endHour: 11 },
@@ -19,6 +25,18 @@ const DEFAULT_AUTOMATION_MESSAGE_TEMPLATES = {
     LEAD_SPRINT: {
         title: 'Lead queue is warm',
         body: '{{count}} follow-up {{lead_label}} {{are_is}} ready today. A quick callback sprint before the day gets noisy can turn curiosity into walk-ins.',
+    },
+    TRIAL_TODAY: {
+        title: 'Trial floor is warm today',
+        body: '{{count}} {{lead_label}} {{has_have}} a trial booked today. Prep the welcome call and front-desk handoff before they arrive.',
+    },
+    OWNER_DIGEST: {
+        title: 'GymVault morning digest',
+        body: '{{renewals}} renewals, {{dues}} dues, {{leads}} follow-ups, {{low_stock}} low-stock products, {{suspicious}} suspicious entries, and {{payroll}} payroll approvals need attention today.',
+    },
+    REVENUE_LEAKAGE: {
+        title: 'Revenue leakage radar',
+        body: '{{count}} leakage {{issue_label}} detected today. Open Automation to clear dues, stock, attendance, and payroll gaps before they compound.',
     },
     RENEWAL_RADAR: {
         title: 'Renewals are within reach',
@@ -54,8 +72,15 @@ const DEFAULT_AUTOMATION_MESSAGE_TEMPLATES = {
     },
 };
 const DEFAULT_AUTOMATION_SETTINGS = {
+    automation_enabled: true,
     owner_staff_enabled: true,
     member_push_enabled: true,
+    whatsapp_autopilot_enabled: false,
+    owner_digest_enabled: true,
+    leakage_detector_enabled: true,
+    staff_task_autopilot_enabled: true,
+    whatsapp_daily_limit: 25,
+    whatsapp_quiet_hours: { start: '21:00', end: '09:00' },
     owner_staff_slots: {
         MORNING: true,
         AFTERNOON: true,
@@ -97,8 +122,18 @@ const formatCurrency = (amount, currencyCode = 'INR') => {
 const normalizeAutomationSettings = (value) => {
     const raw = value && typeof value === 'object' ? value : {};
     return {
+        automation_enabled: raw.automation_enabled !== false,
         owner_staff_enabled: raw.owner_staff_enabled !== false,
         member_push_enabled: raw.member_push_enabled !== false,
+        whatsapp_autopilot_enabled: raw.whatsapp_autopilot_enabled === true,
+        owner_digest_enabled: raw.owner_digest_enabled !== false,
+        leakage_detector_enabled: raw.leakage_detector_enabled !== false,
+        staff_task_autopilot_enabled: raw.staff_task_autopilot_enabled !== false,
+        whatsapp_daily_limit: Math.min(250, Math.max(1, toInt(raw.whatsapp_daily_limit) || DEFAULT_AUTOMATION_SETTINGS.whatsapp_daily_limit)),
+        whatsapp_quiet_hours: {
+            start: /^\d{2}:\d{2}$/.test(String(raw.whatsapp_quiet_hours?.start || '')) ? raw.whatsapp_quiet_hours.start : DEFAULT_AUTOMATION_SETTINGS.whatsapp_quiet_hours.start,
+            end: /^\d{2}:\d{2}$/.test(String(raw.whatsapp_quiet_hours?.end || '')) ? raw.whatsapp_quiet_hours.end : DEFAULT_AUTOMATION_SETTINGS.whatsapp_quiet_hours.end,
+        },
         owner_staff_slots: {
             ...DEFAULT_AUTOMATION_SETTINGS.owner_staff_slots,
             ...(raw.owner_staff_slots && typeof raw.owner_staff_slots === 'object' ? raw.owner_staff_slots : {}),
@@ -120,6 +155,27 @@ const normalizeAutomationSettings = (value) => {
             }];
         })),
     };
+};
+
+const mergeAutomationSettings = (baseValue, overrideValue) => {
+    const base = normalizeAutomationSettings(baseValue);
+    const override = overrideValue && typeof overrideValue === 'object' ? overrideValue : {};
+    return normalizeAutomationSettings({
+        ...base,
+        ...override,
+        owner_staff_slots: {
+            ...base.owner_staff_slots,
+            ...(override.owner_staff_slots && typeof override.owner_staff_slots === 'object' ? override.owner_staff_slots : {}),
+        },
+        member_slots: {
+            ...base.member_slots,
+            ...(override.member_slots && typeof override.member_slots === 'object' ? override.member_slots : {}),
+        },
+        message_templates: {
+            ...base.message_templates,
+            ...(override.message_templates && typeof override.message_templates === 'object' ? override.message_templates : {}),
+        },
+    });
 };
 
 const interpolateAutomationTemplate = (template, variables = {}) => String(template || '').replace(/{{\s*([a-z0-9_]+)\s*}}/gi, (_match, key) => {
@@ -154,6 +210,7 @@ const getLocalTimeContext = (timezone) => {
         localDate: `${parts.year}-${parts.month}-${parts.day}`,
         localHour: toInt(parts.hour),
         localMinute: toInt(parts.minute),
+        currentTime: `${parts.hour}:${parts.minute}`,
     };
 };
 
@@ -203,13 +260,47 @@ const ensureAutomationSchema = async () => {
                 created_at       TIMESTAMPTZ DEFAULT NOW(),
                 UNIQUE (gym_id, member_id, local_date)
             );
+            CREATE TABLE IF NOT EXISTS member_whatsapp_automation_log (
+                id               SERIAL PRIMARY KEY,
+                gym_id           INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+                member_id        INTEGER REFERENCES members(id) ON DELETE CASCADE,
+                local_date       DATE NOT NULL,
+                slot_key         VARCHAR(30) NOT NULL,
+                automation_key   VARCHAR(60) NOT NULL,
+                template_key     VARCHAR(60) DEFAULT '',
+                status           VARCHAR(30) DEFAULT 'QUEUED',
+                message          TEXT DEFAULT '',
+                delivery_log_id  INTEGER,
+                created_at       TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (gym_id, member_id, local_date, automation_key)
+            );
+            CREATE TABLE IF NOT EXISTS revenue_leakage_findings (
+                id             SERIAL PRIMARY KEY,
+                gym_id         INTEGER REFERENCES gyms(id) ON DELETE CASCADE,
+                local_date     DATE NOT NULL,
+                leakage_key    VARCHAR(80) NOT NULL,
+                source_ref     VARCHAR(120) DEFAULT '',
+                title          VARCHAR(200) NOT NULL,
+                message        TEXT NOT NULL,
+                severity       VARCHAR(20) DEFAULT 'MEDIUM',
+                amount         NUMERIC(12, 2) DEFAULT 0,
+                status         VARCHAR(20) DEFAULT 'OPEN',
+                staff_task_id  INTEGER REFERENCES staff_tasks(id) ON DELETE SET NULL,
+                created_at     TIMESTAMPTZ DEFAULT NOW(),
+                resolved_at    TIMESTAMPTZ,
+                UNIQUE (gym_id, local_date, leakage_key, source_ref)
+            );
             CREATE INDEX IF NOT EXISTS idx_notification_automation_log_gym_date ON notification_automation_log(gym_id, local_date DESC);
             CREATE INDEX IF NOT EXISTS idx_notification_automation_log_created_at ON notification_automation_log(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_gym_date ON member_notification_automation_log(gym_id, local_date DESC);
             CREATE INDEX IF NOT EXISTS idx_member_notification_automation_log_member_date ON member_notification_automation_log(member_id, local_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_member_whatsapp_automation_log_gym_date ON member_whatsapp_automation_log(gym_id, local_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_revenue_leakage_findings_gym_date ON revenue_leakage_findings(gym_id, local_date DESC, status);
             ALTER TABLE platform_settings
             ADD COLUMN IF NOT EXISTS automation_settings JSONB
             DEFAULT '{"owner_staff_enabled": true, "member_push_enabled": true, "owner_staff_slots": {"MORNING": true, "AFTERNOON": true, "EVENING": true}, "member_slots": {"MORNING": true, "AFTERNOON": false, "EVENING": true}, "member_max_per_slot": 25}'::jsonb;
+            ALTER TABLE gyms
+            ADD COLUMN IF NOT EXISTS notification_automation_settings JSONB DEFAULT '{}'::jsonb;
             INSERT INTO platform_settings (id)
             VALUES (1)
             ON CONFLICT (id) DO NOTHING;
@@ -315,7 +406,38 @@ const getGymMetrics = async (gymId, timezone) => {
                   AND l.trial_date IS NOT NULL
                   AND timezone($2, l.trial_date)::date = timezone($2, NOW())::date
                   AND COALESCE(UPPER(l.status), 'NEW') NOT IN ('LOST', 'CONVERTED')
-            ), 0) AS trials_today_count`,
+                        ), 0) AS trials_today_count,
+                        COALESCE((
+                                SELECT COUNT(*)::INT
+                                FROM pos_products pp
+                                WHERE pp.gym_id = $1
+                                    AND pp.deleted_at IS NULL
+                                    AND COALESCE(pp.track_stock, TRUE) = TRUE
+                                    AND pp.stock_qty > 0
+                                    AND pp.stock_qty <= pp.low_stock_threshold
+                        ), 0) AS low_stock_count,
+                        COALESCE((
+                                SELECT COUNT(*)::INT
+                                FROM attendance a
+                                WHERE a.gym_id = $1
+                                    AND a.deleted_at IS NULL
+                                    AND COALESCE(a.is_suspicious, FALSE) = TRUE
+                                    AND timezone($2, a.check_in_time)::date = timezone($2, NOW())::date
+                        ), 0) AS suspicious_attendance_count,
+                        COALESCE((
+                                SELECT COUNT(*)::INT
+                                FROM payroll_entries pe
+                                WHERE pe.gym_id = $1
+                                    AND COALESCE(UPPER(pe.status), 'PENDING_APPROVAL') = 'PENDING_APPROVAL'
+                        ), 0) AS pending_payroll_count,
+                        COALESCE((
+                                SELECT COUNT(*)::INT
+                                FROM members m
+                                WHERE m.gym_id = $1
+                                    AND m.deleted_at IS NULL
+                                    AND m.date_of_birth IS NOT NULL
+                                    AND TO_CHAR(m.date_of_birth, 'MM-DD') = TO_CHAR(timezone($2, NOW())::date, 'MM-DD')
+                        ), 0) AS birthday_count`,
         [gymId, timezone]
     );
 
@@ -511,11 +633,12 @@ const buildWinbackNudge = (metrics, settings) => {
     };
 };
 
-const pickInternalNotificationCandidate = ({ slot, metrics, gym, settings }) => {
+const pickInternalNotificationCandidate = ({ slot, metrics, gym, settings, leakageFindings = [] }) => {
     if (!slot) return null;
 
     if (slot.key === 'MORNING') {
         return (
+            buildOwnerDigest(metrics, settings) ||
             buildSetupNudge(metrics, settings) ||
             buildTrialTodayNudge(metrics, settings) ||
             buildLeadNudge(metrics, settings) ||
@@ -527,6 +650,7 @@ const pickInternalNotificationCandidate = ({ slot, metrics, gym, settings }) => 
 
     if (slot.key === 'AFTERNOON') {
         return (
+            buildRevenueLeakageNudge(leakageFindings, settings) ||
             buildAttendancePulse(metrics, settings) ||
             buildRenewalNudge(metrics.expiring_7d_count, 'WEEK', settings) ||
             buildLeadNudge(metrics, settings) ||
@@ -535,10 +659,89 @@ const pickInternalNotificationCandidate = ({ slot, metrics, gym, settings }) => 
     }
 
     return (
+        buildRevenueLeakageNudge(leakageFindings, settings) ||
         buildCollectionsNudge(metrics, gym.currency, settings) ||
         buildWinbackNudge(metrics, settings) ||
         buildRenewalNudge(metrics.expiring_3d_count, 'FINAL_3_DAYS', settings)
     );
+};
+
+const findTaskAssignee = async (gymId) => {
+    const result = await pool.query(
+        `SELECT id
+         FROM users
+         WHERE gym_id = $1
+           AND UPPER(COALESCE(role, '')) <> 'OWNER'
+           AND COALESCE(is_active, TRUE) = TRUE
+         ORDER BY CASE UPPER(COALESCE(staff_role, ''))
+             WHEN 'MANAGER' THEN 0
+             WHEN 'RECEPTION' THEN 1
+             WHEN 'ACCOUNTANT' THEN 2
+             ELSE 3
+         END, id ASC
+         LIMIT 1`,
+        [gymId]
+    );
+    return result.rows[0]?.id || null;
+};
+
+const upsertLeakageFindingsAndTasks = async ({ gym, localDate, findings, settings }) => {
+    if (!settings.leakage_detector_enabled || findings.length === 0) {
+        return { findingsCreated: 0, tasksCreated: 0 };
+    }
+
+    let findingsCreated = 0;
+    let tasksCreated = 0;
+    const assigneeId = settings.staff_task_autopilot_enabled ? await findTaskAssignee(gym.id) : null;
+
+    for (const finding of findings) {
+        const sourceRef = `${localDate}`;
+        const inserted = await pool.query(
+            `INSERT INTO revenue_leakage_findings (gym_id, local_date, leakage_key, source_ref, title, message, severity, amount)
+             VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (gym_id, local_date, leakage_key, source_ref) DO NOTHING
+             RETURNING id`,
+            [gym.id, localDate, finding.key, sourceRef, finding.title, finding.message, finding.severity, finding.amount]
+        );
+        if (inserted.rows.length > 0) findingsCreated += 1;
+
+        if (!assigneeId) continue;
+        const marker = `[AUTO:${finding.key}:${localDate}]`;
+        const existingTask = await pool.query(
+            `SELECT id
+             FROM staff_tasks
+             WHERE gym_id = $1
+               AND description LIKE $2
+               AND COALESCE(status, 'OPEN') NOT IN ('COMPLETED', 'CANCELLED')
+             LIMIT 1`,
+            [gym.id, `%${marker}%`]
+        );
+        if (existingTask.rows.length > 0) continue;
+
+        const task = await pool.query(
+            `INSERT INTO staff_tasks (gym_id, branch_id, assigned_to, title, description, category, priority, status, due_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', NOW() + INTERVAL '1 day')
+             RETURNING id`,
+            [
+                gym.id,
+                'branch-1',
+                assigneeId,
+                finding.title,
+                `${finding.message}\n\n${marker}`,
+                finding.category || 'OTHER',
+                finding.severity === 'HIGH' ? 'HIGH' : 'MEDIUM',
+            ]
+        );
+        tasksCreated += 1;
+        await pool.query(
+            `UPDATE revenue_leakage_findings
+             SET staff_task_id = $5
+             WHERE gym_id = $1 AND local_date = $2::date AND leakage_key = $3 AND source_ref = $4`,
+            [gym.id, localDate, finding.key, sourceRef, task.rows[0]?.id || null]
+        ).catch(() => {});
+    }
+
+    return { findingsCreated, tasksCreated };
 };
 
 const createNotificationAndLog = async ({ gymId, localDate, slotKey, candidate, metrics }) => {
@@ -611,6 +814,178 @@ const getMemberAutomationCountForDay = async (gymId, localDate) => {
         [gymId, localDate]
     );
     return toInt(result.rows[0]?.total);
+};
+
+const getApprovedWhatsappTemplates = async (gymId) => {
+    const result = await pool.query(
+        `SELECT template_key, title, whatsapp_text, whatsapp_template_name, whatsapp_template_language
+         FROM gym_message_templates
+         WHERE gym_id = $1
+           AND is_active = TRUE
+           AND UPPER(COALESCE(whatsapp_template_status, '')) = 'APPROVED'
+           AND COALESCE(whatsapp_template_name, '') <> ''`,
+        [gymId]
+    );
+    return new Map(result.rows.map((template) => [String(template.template_key || '').trim().toUpperCase(), template]));
+};
+
+const pickWhatsappTemplate = (templates, keys) => keys.map((key) => templates.get(key)).find(Boolean) || null;
+
+const getWhatsappRecipients = async ({ gymId, timezone, localDate, automationKey, criteria, limit }) => {
+    const result = await pool.query(
+        `WITH latest_membership AS (
+            SELECT DISTINCT ON (ms.member_id)
+                ms.member_id,
+                ms.status,
+                ms.end_date,
+                p.name AS plan_name
+            FROM memberships ms
+            LEFT JOIN plans p ON p.id = ms.plan_id
+            WHERE ms.gym_id = $1 AND ms.deleted_at IS NULL
+            ORDER BY ms.member_id, ms.end_date DESC NULLS LAST, ms.created_at DESC
+        ), latest_due AS (
+            SELECT DISTINCT ON (p.user_id)
+                p.user_id,
+                COALESCE(p.amount_due, 0) AS amount_due
+            FROM payments p
+            WHERE p.gym_id = $1 AND p.deleted_at IS NULL
+            ORDER BY p.user_id, p.payment_date DESC NULLS LAST, p.id DESC
+        )
+        SELECT
+            m.id,
+            m.full_name,
+            m.phone,
+            lm.plan_name,
+            COALESCE(lm.status, 'UNPAID') AS membership_status,
+            COALESCE(lm.end_date - $2::date, 0)::INT AS days_to_expiry,
+            COALESCE(ld.amount_due, 0)::NUMERIC(10, 2) AS amount_due,
+            ($2::date - timezone($3, COALESCE(m.last_visit, m.created_at))::date)::INT AS days_inactive
+        FROM members m
+        LEFT JOIN latest_membership lm ON lm.member_id = m.id
+        LEFT JOIN latest_due ld ON ld.user_id = m.id
+        WHERE m.gym_id = $1
+          AND m.deleted_at IS NULL
+          AND RIGHT(REGEXP_REPLACE(COALESCE(m.phone, ''), '\\D', '', 'g'), 10) <> ''
+          AND NOT EXISTS (
+              SELECT 1 FROM member_whatsapp_automation_log log
+              WHERE log.gym_id = $1
+                AND log.member_id = m.id
+                AND log.local_date = $2::date
+                AND log.automation_key = $4
+          )
+          AND ${criteria}
+        ORDER BY COALESCE(ld.amount_due, 0) DESC, COALESCE(lm.end_date, NOW()::date) ASC, m.full_name ASC
+        LIMIT $5`,
+        [gymId, localDate, timezone, automationKey, limit]
+    );
+    return result.rows;
+};
+
+const sendWhatsappAutopilot = async ({ gym, timezone, localDate, slot, settings, localContext }) => {
+    if (!settings.whatsapp_autopilot_enabled || isWithinQuietHours(localContext.currentTime, settings.whatsapp_quiet_hours)) {
+        return { sent: 0, failed: 0, skipped: 1 };
+    }
+
+    await ensureWhatsAppDeliverySchema();
+    const gymConfig = await pool.query(
+        `SELECT name, messaging_whatsapp_number, messaging_whatsapp_status, bulk_monthly_limit
+         FROM gyms WHERE id = $1 LIMIT 1`,
+        [gym.id]
+    );
+    const config = gymConfig.rows[0] || {};
+    if (String(config.messaging_whatsapp_status || '').toUpperCase() !== 'CONNECTED' || !config.messaging_whatsapp_number) {
+        return { sent: 0, failed: 0, skipped: 1 };
+    }
+
+    const dailyCount = await pool.query(
+        `SELECT COUNT(*)::INT AS count
+         FROM member_whatsapp_automation_log
+         WHERE gym_id = $1 AND local_date = $2::date AND status = 'SENT'`,
+        [gym.id, localDate]
+    );
+    const remainingDaily = Math.max(0, settings.whatsapp_daily_limit - toInt(dailyCount.rows[0]?.count));
+    if (remainingDaily <= 0) return { sent: 0, failed: 0, skipped: 1 };
+
+    const templates = await getApprovedWhatsappTemplates(gym.id);
+    if (templates.size === 0) return { sent: 0, failed: 0, skipped: 1 };
+
+    const campaigns = [
+        { key: 'WHATSAPP_DUE', templateKeys: ['PAYMENT_DUE', 'UNPAID'], criteria: `COALESCE(ld.amount_due, 0) > 0` },
+        { key: 'WHATSAPP_RENEWAL', templateKeys: ['RENEWAL_REMINDER', 'EXPIRING_SOON'], criteria: `COALESCE(lm.status, '') = 'ACTIVE' AND (lm.end_date - $2::date) IN (0, 1, 3, 7)` },
+        { key: 'WHATSAPP_COMEBACK', templateKeys: ['INACTIVE', 'SALES_OFFER'], criteria: `($2::date - timezone($3, COALESCE(m.last_visit, m.created_at))::date) >= 10` },
+        { key: 'WHATSAPP_BIRTHDAY', templateKeys: ['BIRTHDAY', 'SALES_OFFER'], criteria: `m.date_of_birth IS NOT NULL AND TO_CHAR(m.date_of_birth, 'MM-DD') = TO_CHAR($2::date, 'MM-DD')` },
+    ];
+
+    const campaign = campaigns.find((item) => pickWhatsappTemplate(templates, item.templateKeys));
+    if (!campaign) return { sent: 0, failed: 0, skipped: 1 };
+    const selectedTemplate = pickWhatsappTemplate(templates, campaign.templateKeys);
+    const recipients = await getWhatsappRecipients({
+        gymId: gym.id,
+        timezone,
+        localDate,
+        automationKey: campaign.key,
+        criteria: campaign.criteria,
+        limit: Math.min(remainingDaily, 25),
+    });
+    if (recipients.length === 0) return { sent: 0, failed: 0, skipped: 1 };
+
+    const suppressed = await getRecentMetaSuppressionRecipients(gym.id, recipients.map((member) => member.phone), 24);
+    let sent = 0;
+    let failed = 0;
+    for (const member of recipients) {
+        const recipientNumber = normalizeLocalIndianPhone(member.phone);
+        const suppressedEntry = suppressed.get(`+91${recipientNumber}`) || suppressed.get(recipientNumber);
+        if (!recipientNumber || suppressedEntry) {
+            failed += 1;
+            continue;
+        }
+
+        const preview = String(selectedTemplate.whatsapp_text || '').replace(/{{\s*([a-zA-Z0-9_]+)\s*}}/g, (_token, key) => {
+            const normalized = String(key || '').toLowerCase();
+            if (normalized === 'name') return member.full_name || 'Member';
+            if (normalized === 'plan') return member.plan_name || 'your plan';
+            if (normalized === 'days_left') return String(Math.max(0, toInt(member.days_to_expiry)));
+            if (normalized === 'gym_name') return config.name || gym.name || 'GymVault';
+            if (normalized === 'message') return 'Your GymVault reminder is ready.';
+            return normalized.replace(/_/g, ' ');
+        });
+
+        try {
+            const delivery = await sendTrackedWhatsAppTemplate({
+                gymId: gym.id,
+                memberId: member.id,
+                initiatedBy: null,
+                sourceKind: 'AUTOMATION',
+                sourceLabel: campaign.key,
+                integratedNumber: config.messaging_whatsapp_number,
+                recipientNumber,
+                recipientName: member.full_name,
+                templateKey: selectedTemplate.template_key,
+                templateTitle: selectedTemplate.title,
+                templateName: selectedTemplate.whatsapp_template_name,
+                templateLanguage: selectedTemplate.whatsapp_template_language || 'en_US',
+                messagePreview: preview,
+                variables: buildTemplateBodyVariables(selectedTemplate.whatsapp_text, member, config.name || gym.name || 'GymVault'),
+            });
+            await pool.query(
+                `INSERT INTO member_whatsapp_automation_log (gym_id, member_id, local_date, slot_key, automation_key, template_key, status, message, delivery_log_id)
+                 VALUES ($1, $2, $3::date, $4, $5, $6, 'SENT', $7, $8)
+                 ON CONFLICT (gym_id, member_id, local_date, automation_key) DO NOTHING`,
+                [gym.id, member.id, localDate, slot.key, campaign.key, selectedTemplate.template_key, preview, delivery.logId]
+            );
+            sent += 1;
+        } catch (err) {
+            failed += 1;
+            await pool.query(
+                `INSERT INTO member_whatsapp_automation_log (gym_id, member_id, local_date, slot_key, automation_key, template_key, status, message)
+                 VALUES ($1, $2, $3::date, $4, $5, $6, 'FAILED', $7)
+                 ON CONFLICT (gym_id, member_id, local_date, automation_key) DO NOTHING`,
+                [gym.id, member.id, localDate, slot.key, campaign.key, selectedTemplate.template_key, err?.message || 'WhatsApp automation failed']
+            ).catch(() => {});
+        }
+    }
+
+    return { sent, failed, skipped: 0 };
 };
 
 const getMemberPushRecipients = async ({ gymId, timezone, localDate, criteria, limit }) => {
@@ -845,19 +1220,22 @@ const createMemberCampaignLogs = async ({ gymId, localDate, slotKey, campaign })
         }));
 };
 
-const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null } = {}) => {
+const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null, targetGymId = null } = {}) => {
     if (!dryRun && automationRunPromise) {
         return automationRunPromise;
     }
 
     const task = (async () => {
         await ensureAutomationSchema();
-        const automationSettings = await getPlatformAutomationSettings();
+        const platformAutomationSettings = await getPlatformAutomationSettings();
+        const scopedGymId = Number.parseInt(targetGymId, 10) || null;
 
         const gymsRes = await pool.query(
-            `SELECT id, name, COALESCE(NULLIF(currency, ''), 'INR') AS currency, COALESCE(NULLIF(timezone, ''), $1) AS timezone
-             FROM gyms`,
-            [DEFAULT_GYM_TIMEZONE]
+            `SELECT id, name, COALESCE(NULLIF(currency, ''), 'INR') AS currency, COALESCE(NULLIF(timezone, ''), $1) AS timezone,
+                    COALESCE(notification_automation_settings, '{}'::jsonb) AS notification_automation_settings
+             FROM gyms
+             WHERE ($2::int IS NULL OR id = $2::int)`,
+            [DEFAULT_GYM_TIMEZONE, scopedGymId]
         );
 
         const summary = {
@@ -866,6 +1244,9 @@ const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null
             internal_campaigns_sent: 0,
             member_campaigns_sent: 0,
             member_pushes_sent: 0,
+            whatsapp_messages_sent: 0,
+            leakage_findings_created: 0,
+            staff_tasks_created: 0,
             skipped: 0,
             candidates: [],
             errors: [],
@@ -875,6 +1256,12 @@ const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null
             summary.processed += 1;
 
             try {
+                const automationSettings = mergeAutomationSettings(platformAutomationSettings, gym.notification_automation_settings);
+                if (!automationSettings.automation_enabled) {
+                    summary.skipped += 1;
+                    continue;
+                }
+
                 const timezone = await getGymTimezone(pool, gym.id).catch(() => gym.timezone || DEFAULT_GYM_TIMEZONE);
                 const localContext = getLocalTimeContext(timezone);
                 const slot = normalizeSlotKey(forceSlot) || getActiveSlot(localContext.localHour);
@@ -885,13 +1272,40 @@ const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null
                 }
 
                 const metrics = await getGymMetrics(gym.id, timezone);
+                const leakageFindings = automationSettings.leakage_detector_enabled ? buildRevenueLeakageFindings(metrics, gym) : [];
                 let hasCandidate = false;
                 let deliveredSomething = false;
+
+                if (leakageFindings.length > 0) {
+                    hasCandidate = true;
+                    if (dryRun) {
+                        summary.candidates.push({
+                            audience: 'OWNER_STAFF',
+                            gym_id: gym.id,
+                            gym_name: gym.name,
+                            slot: slot.key,
+                            candidate: {
+                                key: 'REVENUE_LEAKAGE_FINDINGS',
+                                findings: leakageFindings.length,
+                                preview: leakageFindings[0],
+                            },
+                        });
+                    } else {
+                        const leakageResult = await upsertLeakageFindingsAndTasks({
+                            gym,
+                            localDate: localContext.localDate,
+                            findings: leakageFindings,
+                            settings: automationSettings,
+                        });
+                        summary.leakage_findings_created += leakageResult.findingsCreated;
+                        summary.staff_tasks_created += leakageResult.tasksCreated;
+                    }
+                }
 
                 if (automationSettings.owner_staff_enabled && isSlotEnabled(automationSettings.owner_staff_slots, slot.key)) {
                     const internalSentToday = await getInternalAutomationCountForDay(gym.id, localContext.localDate);
                     if (internalSentToday < (automationSettings.owner_staff_daily_limit || DEFAULT_AUTOMATION_SETTINGS.owner_staff_daily_limit)) {
-                        const internalCandidate = pickInternalNotificationCandidate({ slot, metrics, gym, settings: automationSettings });
+                        const internalCandidate = pickInternalNotificationCandidate({ slot, metrics, gym, settings: automationSettings, leakageFindings });
                         if (internalCandidate) {
                             hasCandidate = true;
                             if (dryRun) {
@@ -937,6 +1351,36 @@ const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null
                                     deliveredSomething = true;
                                 }
                             }
+                        }
+                    }
+                }
+
+                if (automationSettings.whatsapp_autopilot_enabled && isSlotEnabled(automationSettings.member_slots, slot.key)) {
+                    hasCandidate = true;
+                    if (dryRun) {
+                        summary.candidates.push({
+                            audience: 'WHATSAPP_MEMBER',
+                            gym_id: gym.id,
+                            gym_name: gym.name,
+                            slot: slot.key,
+                            candidate: {
+                                key: 'WHATSAPP_AUTOPILOT',
+                                daily_limit: automationSettings.whatsapp_daily_limit,
+                                quiet_hours: automationSettings.whatsapp_quiet_hours,
+                            },
+                        });
+                    } else {
+                        const whatsappResult = await sendWhatsappAutopilot({
+                            gym,
+                            timezone,
+                            localDate: localContext.localDate,
+                            slot,
+                            settings: automationSettings,
+                            localContext,
+                        });
+                        summary.whatsapp_messages_sent += whatsappResult.sent;
+                        if (whatsappResult.sent > 0) {
+                            deliveredSomething = true;
                         }
                     }
                 }
@@ -1029,5 +1473,111 @@ const runAutomatedNotificationNudges = async ({ dryRun = false, forceSlot = null
 };
 
 module.exports = {
+    DEFAULT_AUTOMATION_SETTINGS,
+    ensureAutomationSchema,
+    mergeAutomationSettings,
+    normalizeAutomationSettings,
     runAutomatedNotificationNudges,
+};
+
+const buildOwnerDigest = (metrics, settings) => {
+    if (!settings.owner_digest_enabled) return null;
+    const totals = {
+        renewals: toInt(metrics.expiring_3d_count),
+        dues: toInt(metrics.due_members_count),
+        leads: toInt(metrics.due_leads_count) + toInt(metrics.trials_today_count),
+        low_stock: toInt(metrics.low_stock_count),
+        suspicious: toInt(metrics.suspicious_attendance_count),
+        payroll: toInt(metrics.pending_payroll_count),
+    };
+    const workCount = Object.values(totals).reduce((sum, value) => sum + value, 0);
+    if (workCount <= 0) return null;
+
+    const message = buildAutomationMessage({ settings, key: 'OWNER_DIGEST', variables: totals });
+    return { key: 'OWNER_DIGEST', title: message.title, body: message.body, url: '/dashboard' };
+};
+
+const buildRevenueLeakageNudge = (findings, settings) => {
+    const count = Array.isArray(findings) ? findings.length : 0;
+    if (count <= 0) return null;
+    const message = buildAutomationMessage({
+        settings,
+        key: 'REVENUE_LEAKAGE',
+        variables: { count, issue_label: pluralize(count, 'issue') },
+    });
+    return { key: 'REVENUE_LEAKAGE', title: message.title, body: message.body, url: '/settings?tab=automation' };
+};
+
+const minutesFromTime = (value) => {
+    const [hours, minutes] = String(value || '00:00').split(':').map((part) => toInt(part));
+    return (Math.max(0, Math.min(23, hours)) * 60) + Math.max(0, Math.min(59, minutes));
+};
+
+const isWithinQuietHours = (currentTime, quietHours = {}) => {
+    const current = minutesFromTime(currentTime);
+    const start = minutesFromTime(quietHours.start || DEFAULT_AUTOMATION_SETTINGS.whatsapp_quiet_hours.start);
+    const end = minutesFromTime(quietHours.end || DEFAULT_AUTOMATION_SETTINGS.whatsapp_quiet_hours.end);
+    if (start === end) return false;
+    return start < end ? current >= start && current < end : current >= start || current < end;
+};
+
+const buildRevenueLeakageFindings = (metrics, gym) => {
+    const findings = [];
+    const dueMembers = toInt(metrics.due_members_count);
+    const dueAmount = toNumber(metrics.total_due_amount);
+    if (dueMembers > 0 && dueAmount > 0) {
+        findings.push({
+            key: 'PAYMENT_DUES',
+            title: 'Pending dues need collection',
+            message: `${formatCurrency(dueAmount, gym.currency)} is pending across ${dueMembers} ${pluralize(dueMembers, 'member')}.`,
+            severity: dueAmount >= 10000 ? 'HIGH' : 'MEDIUM',
+            amount: dueAmount,
+            category: 'FOLLOW_UP',
+        });
+    }
+    const suspicious = toInt(metrics.suspicious_attendance_count);
+    if (suspicious > 0) {
+        findings.push({
+            key: 'SUSPICIOUS_ATTENDANCE',
+            title: 'Suspicious attendance needs review',
+            message: `${suspicious} suspicious ${pluralize(suspicious, 'check-in')} detected today.`,
+            severity: 'HIGH',
+            amount: 0,
+            category: 'FRONT_DESK',
+        });
+    }
+    const lowStock = toInt(metrics.low_stock_count);
+    if (lowStock > 0) {
+        findings.push({
+            key: 'LOW_STOCK',
+            title: 'POS stock can block sales',
+            message: `${lowStock} POS ${pluralize(lowStock, 'product')} at or below low-stock threshold.`,
+            severity: 'MEDIUM',
+            amount: 0,
+            category: 'INVENTORY',
+        });
+    }
+    const payroll = toInt(metrics.pending_payroll_count);
+    if (payroll > 0) {
+        findings.push({
+            key: 'PAYROLL_PENDING',
+            title: 'Payroll approvals are pending',
+            message: `${payroll} payroll ${pluralize(payroll, 'entry', 'entries')} waiting for approval.`,
+            severity: 'MEDIUM',
+            amount: 0,
+            category: 'COUNT',
+        });
+    }
+    const renewals = toInt(metrics.expiring_3d_count);
+    if (renewals > 0) {
+        findings.push({
+            key: 'EXPIRING_RENEWALS',
+            title: 'Renewals may leak revenue',
+            message: `${renewals} active ${pluralize(renewals, 'membership')} expire within 3 days.`,
+            severity: 'HIGH',
+            amount: 0,
+            category: 'FOLLOW_UP',
+        });
+    }
+    return findings;
 };

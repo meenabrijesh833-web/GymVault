@@ -35,6 +35,7 @@ const {
     ensureMemberPaymentsSchema,
     buildDeskCollectionReference,
 } = require('./memberships');
+const { ensureGrowthSchema } = require('./growth');
 
 const router = createValidatedRouter();
 
@@ -145,6 +146,13 @@ const daysUntilDate = (value) => {
 
 const normalizeOptionalMemberEmail = (value) => ensureEmail(value, { field: 'email', max: 100 });
 const normalizeOptionalMemberPhone = (value) => ensurePhone10(value, { field: 'phone' });
+const cleanGrowthText = (value, max = 240) => String(value || '').trim().slice(0, max);
+const slugifyGrowthText = (value) => cleanGrowthText(value, 100)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100);
+const parseGrowthObject = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
 
 const normalizeMemberDocumentPayload = (payload = {}) => ({
     doc_type: ensureTrimmedString(payload.doc_type, { field: 'doc_type', required: true, max: 60 }),
@@ -231,6 +239,9 @@ const serializeMemberSummary = (row) => ({
     address: row.address || '',
     blood_group: row.blood_group || '',
     medical_notes: row.medical_notes || '',
+    referral_code: row.referral_code || '',
+    referred_by_code: row.referred_by_code || '',
+    review_last_requested_at: row.review_last_requested_at || null,
 });
 
 const mapPlanOption = (plan) => ({
@@ -420,9 +431,22 @@ const getPaymentCapabilitySummary = async (gymId) => {
 };
 
 const loadDashboardData = async (gymId, memberId) => {
+    await ensureGrowthSchema();
     const memberRow = await loadMemberContext(pool, gymId, memberId);
     if (!memberRow) {
         return null;
+    }
+
+    let memberReferralCode = cleanGrowthText(memberRow.referral_code, 80);
+    if (!memberReferralCode) {
+        memberReferralCode = `GV${gymId}M${memberId}`;
+        await pool.query(
+            `UPDATE members
+             SET referral_code = $3
+             WHERE id = $1 AND gym_id = $2 AND COALESCE(referral_code, '') = ''`,
+            [memberId, gymId, memberReferralCode]
+        );
+        memberRow.referral_code = memberReferralCode;
     }
 
     const [planRows, dueSummary, bookingSummary, recentPayments, upcomingBookings, paymentCapabilities, receiptInfo, ownerInfo] = await Promise.all([
@@ -542,7 +566,10 @@ const loadDashboardData = async (gymId, memberId) => {
                 gym_logo,
                 owner_signature,
                 COALESCE(tax_id, '') AS tax_id,
-                COALESCE(currency, '₹') AS currency
+                     COALESCE(currency, '₹') AS currency,
+                     COALESCE(public_slug, '') AS public_slug,
+                     COALESCE(referral_settings, '{}'::jsonb) AS referral_settings,
+                     COALESCE(review_settings, '{}'::jsonb) AS review_settings
              FROM gyms
              WHERE id = $1
              LIMIT 1`,
@@ -561,6 +588,13 @@ const loadDashboardData = async (gymId, memberId) => {
 
     const receiptRow = receiptInfo.rows[0] || {};
     const ownerRow = ownerInfo.rows[0] || {};
+    let publicSlug = cleanGrowthText(receiptRow.public_slug, 120);
+    if (!publicSlug) {
+        publicSlug = `${slugifyGrowthText(receiptRow.name || 'gym')}-${gymId}`;
+        await pool.query('UPDATE gyms SET public_slug = $1 WHERE id = $2 AND COALESCE(public_slug, \'\') = \'\'', [publicSlug, gymId]);
+    }
+    const referralSettings = parseGrowthObject(receiptRow.referral_settings);
+    const reviewSettings = parseGrowthObject(receiptRow.review_settings);
 
     return {
         member: serializeMemberSummary(memberRow),
@@ -585,6 +619,16 @@ const loadDashboardData = async (gymId, memberId) => {
             owner_name: ownerRow.full_name || '',
             tax_id: receiptRow.tax_id || '',
             currency: receiptRow.currency || '₹',
+        },
+        growth: {
+            public_slug: publicSlug,
+            referral_code: memberReferralCode,
+            referral_url: publicSlug ? `/g/${publicSlug}?ref=${encodeURIComponent(memberReferralCode)}` : '',
+            referral_reward_text: cleanGrowthText(referralSettings.reward_text || 'Bring a friend and unlock a gym reward.', 240),
+            referrals_enabled: referralSettings.enabled !== false,
+            review_url: cleanGrowthText(reviewSettings.google_review_url, 2048),
+            reviews_enabled: reviewSettings.enabled !== false,
+            review_prompt: cleanGrowthText(reviewSettings.private_feedback_text || 'Enjoying your gym? Share a review and help more people find us.', 500),
         },
     };
 };
